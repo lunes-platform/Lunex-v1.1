@@ -10,6 +10,7 @@ import {
   classifyTrade,
   maxNativeSpendable
 } from '../nativeToken'
+import { nativeGasReservePlanck } from '../gasReserve'
 
 const WLUNES_ADDR = '5C75w2nFNbjd8cZFSparTvQHJ52nca7EfQYBYueBiD5rzYJW'
 const LUSDT_ADDR = '5HDcVt1VQbkdhxd4xNKjhGzjCgWCyoCzjEY9f75YDem7oVhA'
@@ -110,6 +111,9 @@ describe('classifyTrade', () => {
 })
 
 describe('maxNativeSpendable', () => {
+  it('uses the same reserve as utils/gasReserve (one source of truth)', () => {
+    expect(GAS_RESERVE_LUNES).toBe(Number(nativeGasReservePlanck()) / 1e8)
+  })
   it('subtracts the gas reserve from the native balance', () => {
     expect(maxNativeSpendable(10)).toBeCloseTo(10 - GAS_RESERVE_LUNES, 8)
   })

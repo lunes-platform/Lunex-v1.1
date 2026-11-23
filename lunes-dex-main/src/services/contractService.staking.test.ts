@@ -32,7 +32,9 @@ const makeTx = () => {
     cb = c
     return Promise.resolve(unsub)
   })
-  const builder = vi.fn((..._args: unknown[]) => ({ signAndSend }))
+  // paymentInfo: network fee estimate read before signing (txPipeline)
+  const paymentInfo = vi.fn().mockResolvedValue({ partialFee: 1n })
+  const builder = vi.fn((..._args: unknown[]) => ({ signAndSend, paymentInfo }))
   return {
     builder,
     signAndSend,
@@ -66,7 +68,16 @@ const expectFinalityGating = async (
 }
 
 beforeEach(() => {
-  service.api = { registry: { createType: vi.fn(() => ({})) } }
+  service.api = {
+    registry: { createType: vi.fn(() => ({})) },
+    // free balance + existential deposit for the fee preflight (txPipeline)
+    query: {
+      system: {
+        account: vi.fn().mockResolvedValue({ data: { free: 10n ** 18n } })
+      }
+    },
+    consts: { balances: { existentialDeposit: 1n } }
+  }
   service.contracts = { staking: bob }
 })
 

@@ -30,6 +30,7 @@ import { requestWalletConnect } from 'pages/header/modals/wallets'
 import { readSessionFetch } from '../../services/sessionService'
 import { useReadSession } from '../../hooks/useReadSession'
 import { SPOT_API_URL } from '../../config/api'
+import { FEATURE_FLAGS } from '../../config/featureFlags'
 import {
   LUNES_DECIMALS,
   MIN_PROPOSAL_POWER_PLANCK,
@@ -307,6 +308,8 @@ export const Governance: React.FC = () => {
     }
   }, [connected, address, hasSession])
 
+  // `power` is the wallet's active stake (LUNES). It decides eligibility to
+  // vote and to propose; it is NOT a vote weight: every vote counts as one.
   const hasStake = (power ?? 0) > 0
   const canPropose = (power ?? 0) >= MIN_PROPOSAL_POWER
 
@@ -383,45 +386,59 @@ export const Governance: React.FC = () => {
         <H1>Governance</H1>
         <Sub>
           Vote on new token listings. You need an active LUNES stake to vote;
-          each vote costs {VOTE_COST} LUNES (one vote per proposal). Proposing
-          costs {proposalFee === null ? '…' : fmt(proposalFee)} LUNES and
-          needs {fmt(MIN_PROPOSAL_POWER)} LUNES staked.
+          each vote costs {VOTE_COST} LUNES. Every eligible wallet has one vote
+          per proposal, whatever the amount staked. Proposing costs{' '}
+          {proposalFee === null ? '…' : fmt(proposalFee)} LUNES and needs{' '}
+          {fmt(MIN_PROPOSAL_POWER)} LUNES staked.
         </Sub>
       </div>
 
       <PowerCard>
         <Col $gap={2}>
-          <Muted $size={12}>Your voting power</Muted>
+          <Muted $size={12}>Your voting eligibility</Muted>
           <PowerValue>
             {!connected ? (
               'Connect wallet'
             ) : power === null ? (
               <SkeletonLine $w="120px" $h={26} />
+            ) : hasStake ? (
+              '1 vote per proposal'
             ) : (
-              <AnimatedNumber value={power} format={v => `${fmt(v)} LUNES`} />
+              'No active stake'
             )}
           </PowerValue>
+          {connected && power !== null && (
+            <Muted $size={12}>
+              Active stake{' '}
+              <AnimatedNumber value={power} format={v => `${fmt(v)} LUNES`} /> ·
+              the amount does not change your vote
+            </Muted>
+          )}
         </Col>
         <Row $gap={8} $wrap>
-          {connected ? (
-            <Button variant="secondary" onClick={() => navigate('/staking')}>
-              Stake to increase
-            </Button>
-          ) : (
+          {!connected ? (
             <Button variant="secondary" onClick={() => requestWalletConnect()}>
               Connect wallet
             </Button>
+          ) : (
+            FEATURE_FLAGS.STAKING && (
+              <Button variant="secondary" onClick={() => navigate('/staking')}>
+                {hasStake ? 'Manage stake' : 'Stake LUNES'}
+              </Button>
+            )
           )}
-          <Button
-            onClick={() => navigate('/listing')}
-            title={
-              connected && !canPropose
-                ? `Requires ${fmt(MIN_PROPOSAL_POWER)} LUNES staked`
-                : undefined
-            }
-          >
-            Propose a listing
-          </Button>
+          {FEATURE_FLAGS.LISTING && (
+            <Button
+              onClick={() => navigate('/listing')}
+              title={
+                connected && !canPropose
+                  ? `Requires ${fmt(MIN_PROPOSAL_POWER)} LUNES staked`
+                  : undefined
+              }
+            >
+              Propose a listing
+            </Button>
+          )}
         </Row>
       </PowerCard>
 
@@ -455,9 +472,11 @@ export const Governance: React.FC = () => {
                 {tab === 'active' ? 'No open proposals' : 'No closed proposals'}
               </h3>
               {tab === 'active'
-                ? 'Want your token on Lunex? Submit a listing for a community vote.'
+                ? FEATURE_FLAGS.LISTING
+                  ? 'Want your token on Lunex? Submit a listing for a community vote.'
+                  : 'New listing proposals will show up here.'
                 : 'Finished votes will show up here.'}
-              {tab === 'active' && (
+              {tab === 'active' && FEATURE_FLAGS.LISTING && (
                 <Button
                   variant="secondary"
                   size="sm"
@@ -526,8 +545,9 @@ export const Governance: React.FC = () => {
                       Yes {yes}%
                     </span>
                     <span style={{ color: C.muted }} className="num">
-                      {fmtCompact(p.votesYes)}/{fmtCompact(MIN_VOTES_FOR_APPROVAL)}{' '}
-                      yes · {fmtCompact(total)} votes
+                      {fmtCompact(p.votesYes)}/
+                      {fmtCompact(MIN_VOTES_FOR_APPROVAL)} yes ·{' '}
+                      {fmtCompact(total)} votes
                     </span>
                     <span style={{ color: C.criticalText2, fontWeight: 600 }}>
                       No {100 - yes}%
@@ -546,13 +566,15 @@ export const Governance: React.FC = () => {
                       <span style={{ color: C.muted }}>
                         Voting requires an active stake.
                       </span>
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => navigate('/staking')}
-                      >
-                        Stake LUNES
-                      </Button>
+                      {FEATURE_FLAGS.STAKING && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => navigate('/staking')}
+                        >
+                          Stake LUNES
+                        </Button>
+                      )}
                     </Row>
                   ) : (
                     <Col $gap={6}>

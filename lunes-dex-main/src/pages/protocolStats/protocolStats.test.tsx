@@ -113,3 +113,20 @@ it('values LUNES-denominated fees at the live LUNES/LUSDT price', () => {
   setSlider('Governance votes per day', 150)
   expect(result('Total ecosystem monthly') - total0).toBeCloseTo(600, -1)
 })
+
+it('shows the spot fee as a single treasury line with no per-recipient split', () => {
+  act(() => root.render(<ProtocolStats />))
+  const card = [...container.querySelectorAll('div')].find(
+    d => d.textContent?.startsWith('Spot orderbook fee') && d.querySelector('span')
+  )
+  expect(card).toBeTruthy()
+  const text = container.textContent ?? ''
+  expect(text).toMatch(/Spot orderbook fee/)
+  expect(text).toMatch(/Treasury/)
+  // the old 50/30/20 and 40/30/20/10 spot shares are gone
+  expect(text).not.toContain('Affiliates monthly (spot)')
+  const spotCard = [...container.querySelectorAll('div')]
+    .filter(d => d.textContent?.includes('maker 0.10%'))
+    .pop()!
+  expect(spotCard.textContent).not.toMatch(/Stakers|Affiliates|Team/)
+})

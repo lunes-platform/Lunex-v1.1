@@ -7,15 +7,16 @@ import { CountUp } from './CountUp'
 import { HowItWorks } from './HowItWorks'
 import { Starfield } from './Starfield'
 import {
-  BENEFITS,
   chgColor,
   ECO_ORBITS,
   fmtChg,
   fmtPrice,
+  footerLinks,
   HERO_ORBITS,
-  MODES,
   NO_DATA,
-  STAT_DEFS
+  STAT_DEFS,
+  visibleBenefits,
+  visibleModes
 } from './data'
 import { useLandingMarket } from './useLandingMarket'
 import * as S from './styles'
@@ -388,7 +389,7 @@ export const Landing: React.FC = () => {
             <S.H2>Built so every participant gets paid</S.H2>
           </S.SectionHead>
           <S.CardGrid $min={280}>
-            {BENEFITS.map((b, i) => (
+            {visibleBenefits().map((b, i) => (
               <S.BenefitCard key={b.title} data-reveal="" data-delay={i * 90}>
                 <S.CardGlow $color={b.glow} $delay={i * 90} />
                 <S.BenefitIcon $color={b.color}>
@@ -414,7 +415,7 @@ export const Landing: React.FC = () => {
             <S.H2>Choose your trajectory</S.H2>
           </S.SectionHead>
           <S.CardGrid $min={260}>
-            {MODES.map((m, i) => (
+            {visibleModes().map((m, i) => (
               <div key={m.kicker} data-speed={m.speed}>
                 <S.ModeCard
                   to={m.to}
@@ -529,12 +530,11 @@ export const Landing: React.FC = () => {
             <span>The unified trading protocol on Lunes.</span>
           </S.FooterBrand>
           <S.FooterLinks>
-            <Link to="/swap">App</Link>
-            <Link to="/docs">Docs</Link>
-            <Link to="/pools">Pools</Link>
-            <Link to="/staking">Staking</Link>
-            <Link to="/governance">Governance</Link>
-            <Link to="/protocol-stats">Revenue</Link>
+            {footerLinks().map(l => (
+              <Link key={l.to} to={l.to}>
+                {l.label}
+              </Link>
+            ))}
           </S.FooterLinks>
         </S.FooterInner>
       </S.Footer>

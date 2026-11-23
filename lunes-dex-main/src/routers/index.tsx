@@ -1,3 +1,4 @@
+import type { ReactElement } from 'react'
 import { Route, Routes } from 'react-router-dom'
 
 import Home from 'pages/home'
@@ -25,39 +26,50 @@ import AgentGetStarted from 'pages/agents/GetStarted'
 import NotFound from 'pages/notFound'
 import Activity from 'pages/activity'
 import Faucet from 'pages/faucet'
+import { FEATURE_FLAGS, type FeatureFlags } from '../config/featureFlags'
+import { enabledRoutePaths } from './routeModes'
 
-const AppRoutes = () => {
+// Element per path. Which paths are registered (and which mode owns each) is
+// decided by the table in ./routeModes; a disabled mode's routes are not
+// registered, so its URLs fall through to the not-found route.
+const ELEMENTS: Record<string, ReactElement> = {
+  '/': <Landing />,
+  '/swap': <Home />,
+  '/trade': <Home />,
+  '/pool': <Pool />,
+  '/pool/asymmetric': <AsymmetricPool />,
+  '/pools': <Pools />,
+  '/liquidity': <Pools />,
+  '/staking': <Staking />,
+  '/stake': <Staking />,
+  '/rewards': <Rewards />,
+  '/community': <Rewards />,
+  '/listing': <Listing />,
+  '/governance': <Governance />,
+  '/spot': <Spot />,
+  '/spot/copytrade': <Copytrade />,
+  '/social': <SocialTrade />,
+  '/social/profile/:id': <SocialProfile />,
+  '/social/settings': <SocialSettings />,
+  '/social/bots': <BotRegistry />,
+  '/docs': <Docs />,
+  '/affiliates': <Affiliates />,
+  '/referral': <Affiliates />,
+  '/protocol-stats': <ProtocolStats />,
+  '/strategies': <StrategyMarketplace />,
+  '/strategies/:id': <StrategyDetail />,
+  '/agent': <AgentDashboard />,
+  '/agents/get-started': <AgentGetStarted />,
+  '/activity': <Activity />,
+  '/faucet': <Faucet />
+}
+
+const AppRoutes = ({ flags = FEATURE_FLAGS }: { flags?: FeatureFlags }) => {
   return (
     <Routes>
-      <Route path="/" element={<Landing />} />
-      <Route path="/swap" element={<Home />} />
-      <Route path="/trade" element={<Home />} />
-      <Route path="/pool" element={<Pool />} />
-      <Route path="/pool/asymmetric" element={<AsymmetricPool />} />
-      <Route path="/pools" element={<Pools />} />
-      <Route path="/liquidity" element={<Pools />} />
-      <Route path="/staking" element={<Staking />} />
-      <Route path="/stake" element={<Staking />} />
-      <Route path="/rewards" element={<Rewards />} />
-      <Route path="/community" element={<Rewards />} />
-      <Route path="/listing" element={<Listing />} />
-      <Route path="/governance" element={<Governance />} />
-      <Route path="/spot" element={<Spot />} />
-      <Route path="/spot/copytrade" element={<Copytrade />} />
-      <Route path="/social" element={<SocialTrade />} />
-      <Route path="/social/profile/:id" element={<SocialProfile />} />
-      <Route path="/social/settings" element={<SocialSettings />} />
-      <Route path="/social/bots" element={<BotRegistry />} />
-      <Route path="/docs" element={<Docs />} />
-      <Route path="/affiliates" element={<Affiliates />} />
-      <Route path="/referral" element={<Affiliates />} />
-      <Route path="/protocol-stats" element={<ProtocolStats />} />
-      <Route path="/strategies" element={<StrategyMarketplace />} />
-      <Route path="/strategies/:id" element={<StrategyDetail />} />
-      <Route path="/agent" element={<AgentDashboard />} />
-      <Route path="/agents/get-started" element={<AgentGetStarted />} />
-      <Route path="/activity" element={<Activity />} />
-      <Route path="/faucet" element={<Faucet />} />
+      {enabledRoutePaths(flags).map(path => (
+        <Route key={path} path={path} element={ELEMENTS[path]} />
+      ))}
       <Route path="*" element={<NotFound />} />
     </Routes>
   )

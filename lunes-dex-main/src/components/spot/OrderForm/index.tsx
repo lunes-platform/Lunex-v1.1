@@ -29,6 +29,7 @@ import MarginTab from './MarginTab'
 import { useSpotBalances } from './useSpotBalances'
 import { requestWalletConnect } from 'pages/header/modals/wallets'
 import { FEATURES } from '../../../config/contracts'
+import { isModeEnabled } from '../../../config/featureFlags'
 import VaultPanel from '../Vault'
 import { useSettlementMode } from '../Vault/useSettlementMode'
 import { notifyVaultChanged } from '../Vault/vaultEvents'
@@ -50,7 +51,9 @@ const ALL_TABS: Array<[Tab, string]> = [
   ['stop-limit', 'Stop-Limit'],
   ['margin', 'Margin']
 ]
-const TABS = FEATURES.MARGIN
+// Margin needs both the legacy beta variable and the operator switch.
+const MARGIN_ON = FEATURES.MARGIN && isModeEnabled('MARGIN')
+const TABS = MARGIN_ON
   ? ALL_TABS
   : ALL_TABS.filter(([k]) => k !== 'margin')
 
@@ -393,7 +396,7 @@ const OrderForm: React.FC = () => {
         spread
       />
 
-      {tab === 'margin' && FEATURES.MARGIN ? (
+      {tab === 'margin' && MARGIN_ON ? (
         <Fade key="margin">
           <MarginTab />
         </Fade>

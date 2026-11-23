@@ -34,8 +34,6 @@ const loadContractModule = (): Promise<PolkadotContractModule> => {
   return contractModulePromise
 }
 
-import { getSignerFor } from '../wallet/activeWallet'
-
 import RouterABI from '../abis/Router.json'
 import FactoryABI from '../abis/Factory.json'
 import PairABI from '../abis/Pair.json'
@@ -68,6 +66,16 @@ import type {
   ListingStats,
   StakePositionView
 } from '../utils/staking'
+import {
+  assertDryRunOk,
+  findInkErr,
+  inkErrVariant,
+  makeDryRunGas,
+  readWeight,
+  sendContractTx,
+  withGasMargin
+} from './txPipeline'
+import type { DescribeContractError, TxOutcome } from './txPipeline'
 
 // Network configuration — env vars override defaults so local dev node is used automatically
 const NETWORKS = {
@@ -104,12 +112,154 @@ export interface PairInfo {
   totalSupply: string
 }
 
-// Dry-run gas limit. proofSize precisa ser generoso (5M) porque swaps passam
-// por chamadas cross-contract aninhadas (router→factory→pair→psp22); 1M causava
-// ContractTrapped (module 24, 0x02000000) no dry-run do swap.
-const DRY_GAS = {
-  refTime: BigInt('500000000000'),
-  proofSize: BigInt('5000000')
+/** Strict result of a factory lookup: `none` only when the factory itself
+ *  answered that the pair does not exist. */
+export type PairLookup =
+  | { status: 'exists'; address: string }
+  | { status: 'none' }
+
+export type SwapQuoteFailure =
+  | 'INVALID_PATH'
+  | 'NO_PAIR'
+  | 'NO_LIQUIDITY'
+  | 'READ_FAILED'
+
+export type SwapQuoteResult =
+  | {
+      ok: true
+      amountIn: string
+      amountOut: string
+      /** Fee-inclusive execution impact in percent (display). */
+      priceImpactPct: number
+      /** amountIn * 10000 / (reserveIn + amountIn): the measure the router's
+       *  price-impact cap is applied to. */
+      routerImpactBps: number
+      /** Router cap in bps (read from the chain; default when unreadable). */
+      maxImpactBps: number
+      pairAddress: string
+      reserveIn: string
+      reserveOut: string
+    }
+  | { ok: false; reason: SwapQuoteFailure; message: string }
+
+export type FeeEstimate = {
+  /** Network fee estimated by the node (planck). */
+  partialFee: bigint
+  /** fee + native value + storage deposit charge + existential deposit. */
+  requiredFree: bigint
+  freeBalance: bigint
+  existentialDeposit: bigint
+  /** freeBalance >= requiredFree */
+  sufficient: boolean
+}
+
+export type FeeEstimateResult =
+  | { status: 'ok'; estimate: FeeEstimate }
+  | { status: 'unavailable'; reason: string; message: string }
+
+export type SwapFeeParams = {
+  method:
+    | 'swapExactNativeForTokens'
+    | 'swapExactTokensForNative'
+    | 'swapExactTokensForTokens'
+  amountIn: string
+  path: string[]
+  to: string
+  deadline: number
+  address: string
+}
+
+export type AddLiquidityFeeParams = {
+  tokenA: string
+  tokenB: string
+  amountA: string
+  amountB: string
+  /** Which side is native LUNES (rides as call value), if any. */
+  nativeSide?: 'A' | 'B'
+  to: string
+  deadline: number
+  address: string
+}
+
+/** Router price-impact cap used when the chain value cannot be read. */
+export const DEFAULT_MAX_PRICE_IMPACT_BPS = 500
+const ROUTER_CAP_TTL_MS = 60_000
+const ZERO_ACCOUNT_HEX =
+  '0x0000000000000000000000000000000000000000000000000000000000000000'
+const ZERO_ACCOUNT_SS58 = '5C4hrfjw9DjXZTzV3MwzrrAr9P1MJhSrvWGWqi1eSuYmJFpN'
+
+/** Human message for a Router `RouterError` (variant path from the dry-run),
+ *  always keeping the variant name for support/debugging. */
+export const describeRouterError: DescribeContractError = (_err, variant) => {
+  const [head, inner] = variant.split('.')
+  const key = (head || '').toLowerCase()
+  const messages: Record<string, string> = {
+    expired: 'The transaction deadline has passed. Refresh and try again.',
+    insufficientaamount:
+      'The pool price moved past your slippage for the first token.',
+    insufficientbamount:
+      'The pool price moved past your slippage for the second token.',
+    insufficientoutputamount:
+      'The price moved past your slippage tolerance. Refresh the quote.',
+    insufficientliquidity: 'Not enough liquidity in the pool for this trade.',
+    invalidpath: 'Invalid swap route.',
+    identicaladdresses: 'Both sides of the trade are the same token.',
+    zeroaddress: 'Invalid token address.',
+    excessiveinputamount: 'The trade needs more input than allowed.',
+    pairnotexists: 'This pair does not exist on Lunex.',
+    locked: 'The pool is busy. Try again in a moment.',
+    pathtoolong: 'The swap route is too long.',
+    protocolpaused: 'Trading is paused on-chain right now.',
+    priceimpacttoohigh: 'Price impact is too high for this trade.',
+    unauthorized: 'This account is not allowed to perform this action.',
+    overflow: 'The amounts are too large for this pool.',
+    couldnotreadinput: 'The contract could not decode this call.'
+  }
+  if (key === 'psp22') {
+    const i = (inner || '').toLowerCase()
+    if (i === 'insufficientbalance')
+      return `Insufficient token balance (${variant}).`
+    if (i === 'insufficientallowance')
+      return `Token approval is too low. Approve again (${variant}).`
+    return `Token transfer failed. Check balance and approval (${variant}).`
+  }
+  const msg = messages[key]
+  return msg
+    ? `${msg} (${variant})`
+    : `The router would reject this call (${variant}).`
+}
+
+/** Human message for a Factory `FactoryError` (variant kept for support). */
+export const describeFactoryError: DescribeContractError = (_err, variant) => {
+  const key = (variant.split('.')[0] || '').toLowerCase()
+  const messages: Record<string, string> = {
+    pairexists: 'This pool already exists.',
+    identicaladdresses: 'Both sides of the pool are the same token.',
+    zeroaddress: 'Invalid token address.'
+  }
+  const msg = messages[key]
+  return msg
+    ? `${msg} (${variant})`
+    : `The factory would reject this call (${variant}).`
+}
+
+const deadlineToMs = (deadline: number): number =>
+  deadline > 1e12 ? deadline : deadline * 1000
+
+/** Integer amount from a decoded PSP22 read; throws on anything else. */
+const readAmount = (json: unknown, what: string): string => {
+  if (findInkErr(json)) {
+    throw new Error(`${what} read failed: ${inkErrVariant(findInkErr(json))}`)
+  }
+  let v: unknown = json
+  while (v && typeof v === 'object' && ('ok' in v || 'Ok' in v)) {
+    const o = v as Record<string, unknown>
+    v = 'ok' in o ? o.ok : o.Ok
+  }
+  const s = String(v ?? '').replace(/,/g, '')
+  if (/^\d+$/.test(s)) return BigInt(s).toString()
+  if (/^0x[0-9a-fA-F]+$/.test(s)) return BigInt(s).toString()
+  throw new Error(`${what} read returned an unreadable value`)
 }
 
 class ContractService {
@@ -128,6 +278,9 @@ class ContractService {
   private routerContract: ContractPromise | null = null
   private factoryContract: ContractPromise | null = null
   private stakingContract: ContractPromise | null = null
+
+  // Router price-impact cap, cached briefly (a chain read per quote is waste).
+  private routerCap: { bps: number; at: number } | null = null
 
   /**
    * Build a ContractPromise using the lazily-imported constructor.
@@ -236,7 +389,67 @@ class ContractService {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private makeDryGas(): any {
     if (!this.api) throw new Error('Not connected')
-    return this.api.registry.createType('WeightV2', DRY_GAS)
+    return makeDryRunGas(this.api)
+  }
+
+  /** Every contract write goes through the shared pipeline (txPipeline). */
+  private sendTx(
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    contract: any,
+    method: string,
+    address: string,
+    args: unknown[],
+    opts: { value?: string; describeError?: DescribeContractError } = {}
+  ): Promise<TxOutcome> {
+    if (!this.api) throw new Error('Not connected to blockchain')
+    return sendContractTx({
+      api: this.api,
+      contract,
+      method,
+      address,
+      args,
+      value: opts.value,
+      describeError: opts.describeError
+    })
+  }
+
+  /** Router write: shared pipeline + RouterError messages; resolves the tx
+   *  hash once finalized. */
+  private async sendRouterTx(
+    method: string,
+    account: InjectedAccountWithMeta,
+    args: unknown[],
+    value?: string
+  ): Promise<string> {
+    if (!this.routerContract) throw new Error('Router not initialized')
+    const { txHash } = await this.sendTx(
+      this.routerContract,
+      method,
+      account.address,
+      args,
+      { value, describeError: describeRouterError }
+    )
+    return txHash
+  }
+
+  /** Router pause flag (is_paused). Throws when it cannot be read. */
+  async isRouterPaused(): Promise<boolean> {
+    if (!this.api || !this.routerContract) {
+      throw new Error('Not connected or contracts not set')
+    }
+    const caller = this.contracts?.router || ''
+    const { result, output } = await this.routerContract.query.isPaused(
+      caller,
+      { gasLimit: this.makeDryGas() }
+    )
+    if (!result.isOk || !output) {
+      throw new Error('Could not read the router pause flag')
+    }
+    const v = this.unwrapResult(output.toJSON())
+    if (typeof v !== 'boolean') {
+      throw new Error('Could not read the router pause flag')
+    }
+    return v
   }
 
   /**
@@ -261,55 +474,6 @@ class ContractService {
       break
     }
     return v
-  }
-
-  /**
-   * Decode a pallet dispatchError into a human-readable string.
-   * pallet_contracts (module 24) error codes are mapped to names.
-   */
-  private decodeDispatchError(dispatchError: any): string {
-    try {
-      if (dispatchError.isModule) {
-        const mod = dispatchError.asModule
-        const errorIdx = mod.error[0] // first byte = error index
-        const palletContracts: Record<number, string> = {
-          0: 'OutOfGas',
-          1: 'OutputBufferTooSmall',
-          2: 'TransferFailed',
-          3: 'MaxCallDepthReached',
-          4: 'ContractNotFound',
-          5: 'CodeTooLarge',
-          6: 'InvalidInstantiateInput',
-          13: 'DuplicateContract',
-          14: 'TerminatedInConstructor',
-          16: 'StorageDepositNotEnoughFunds',
-          17: 'StorageDepositLimitExhausted',
-          19: 'ContractReverted',
-          20: 'CodeNotFound',
-          23: 'ContractTrapped',
-          25: 'ContractReverted'
-        }
-        if (mod.index?.toNumber?.() === 24 || mod.index === 24) {
-          const name = palletContracts[errorIdx] ?? `Error(${errorIdx})`
-          if (name === 'ContractReverted') {
-            return 'O contrato reverteu. Verifique saldo de tokens e allowances.'
-          }
-          if (
-            name === 'StorageDepositNotEnoughFunds' ||
-            name === 'StorageDepositLimitExhausted'
-          ) {
-            return 'Saldo LUNES insuficiente para storage deposit.'
-          }
-          if (name === 'OutOfGas') {
-            return 'Gas insuficiente para executar a operação.'
-          }
-          return `Contrato: ${name}`
-        }
-      }
-    } catch {
-      // fall through
-    }
-    return dispatchError.toString()
   }
 
   /**
@@ -356,22 +520,16 @@ class ContractService {
     const contract = this.getTokenContract(tokenAddress)
     if (!contract) return '0'
 
-    try {
-      const { result, output } = await contract.query.balanceOf(
-        accountAddress,
-        { gasLimit: this.makeDryGas() },
-        accountAddress
-      )
-
-      if (result.isOk && output) {
-        const json = output.toJSON() as any
-        return (json?.ok ?? json ?? '0').toString().replace(/,/g, '')
-      }
-      return '0'
-    } catch (error) {
-      console.error('Error getting token balance:', error)
-      return '0'
+    // A failed read is an error, never a zero balance.
+    const { result, output } = await contract.query.balanceOf(
+      accountAddress,
+      { gasLimit: this.makeDryGas() },
+      accountAddress
+    )
+    if (!result.isOk || !output) {
+      throw new Error(`Token balance read failed for ${tokenAddress}`)
     }
+    return readAmount(output.toJSON(), 'Token balance')
   }
 
   /**
@@ -388,23 +546,17 @@ class ContractService {
     const contract = this.getTokenContract(tokenAddress)
     if (!contract) return '0'
 
-    try {
-      const { result, output } = await contract.query.allowance(
-        owner,
-        { gasLimit: this.makeDryGas() },
-        owner,
-        spender
-      )
-
-      if (result.isOk && output) {
-        const json = output.toJSON() as any
-        return (json?.ok ?? json ?? '0').toString().replace(/,/g, '')
-      }
-      return '0'
-    } catch (error) {
-      console.error('Error getting allowance:', error)
-      return '0'
+    // A failed read is an error, never a zero allowance.
+    const { result, output } = await contract.query.allowance(
+      owner,
+      { gasLimit: this.makeDryGas() },
+      owner,
+      spender
+    )
+    if (!result.isOk || !output) {
+      throw new Error(`Allowance read failed for ${tokenAddress}`)
     }
+    return readAmount(output.toJSON(), 'Allowance')
   }
 
   /**
@@ -461,6 +613,10 @@ class ContractService {
   /**
    * Approve token spending
    * ABI label: approve → JS: approve   selector: 0xb20f1bbd
+   *
+   * Resolves `true` once the approval is FINALIZED (so its nonce is committed
+   * before the next signAndSend reads accountNextIndex). Any failure rejects
+   * with the cause — callers can never continue past a failed approval.
    */
   async approveToken(
     tokenAddress: string,
@@ -471,46 +627,32 @@ class ContractService {
     if (!this.api) throw new Error('Not connected to blockchain')
 
     const contract = this.getTokenContract(tokenAddress)
-    if (!contract) return false
+    if (!contract) throw new Error(`Invalid token address: ${tokenAddress}`)
 
     try {
-      const signer = getSignerFor(account.address)
-
-      const { gasRequired } = await contract.query.approve(
-        account.address,
-        { gasLimit: this.makeDryGas() },
+      await this.sendTx(contract, 'approve', account.address, [
         spenderAddress,
         amount
-      )
-
-      await new Promise<void>((resolve, reject) => {
-        contract.tx
-          .approve(
-            { gasLimit: gasRequired, storageDepositLimit: null },
-            spenderAddress,
-            amount
-          )
-          .signAndSend(account.address, { signer }, (result: any) => {
-            if (result.dispatchError) {
-              reject(new Error(result.dispatchError.toString()))
-            } else if (result.status.isFinalized) {
-              // Wait for finalization (not just isInBlock) so the nonce is
-              // fully committed on-chain before any subsequent signAndSend
-              // call reads accountNextIndex. Resolving at isInBlock caused a
-              // nonce race on the second remove-liquidity cycle: the approve
-              // nonce hadn't propagated yet when the remove tx was signed,
-              // producing "1010: Invalid Transaction: bad signature".
-              resolve()
-            }
-          })
-          .catch(reject)
-      })
-
+      ])
       return true
     } catch (error) {
       console.error('Error approving token:', error)
-      return false
+      throw error
     }
+  }
+
+  /** Approve `spender` for `amount` unless the allowance already covers it;
+   *  throws when the approval does not go through. */
+  private async ensureAllowance(
+    token: string,
+    spender: string,
+    amount: string,
+    account: InjectedAccountWithMeta
+  ): Promise<void> {
+    const allowance = await this.getAllowance(token, account.address, spender)
+    if (BigInt(allowance) >= BigInt(amount)) return
+    const approved = await this.approveToken(token, spender, amount, account)
+    if (!approved) throw new Error('Failed to approve token')
   }
 
   // ========================================
@@ -558,7 +700,74 @@ class ContractService {
   }
 
   /**
-   * Get total number of deployed pairs from factory
+   * Strict factory lookup. Unlike `getPair`, a failed read throws: only an
+   * answer from the factory itself counts as "no pair".
+   */
+  async getPairStatus(tokenA: string, tokenB: string): Promise<PairLookup> {
+    if (!this.api || !this.factoryContract) {
+      throw new Error('Not connected or contracts not set')
+    }
+    if (!isValidSubstrateAddress(tokenA) || !isValidSubstrateAddress(tokenB)) {
+      throw new Error('Invalid token address')
+    }
+    const { result, output } = await this.factoryContract.query.getPair(
+      tokenA,
+      { gasLimit: this.makeDryGas() },
+      tokenA,
+      tokenB
+    )
+    if (!result.isOk || !output) throw new Error('Pair lookup failed')
+    const json = output.toJSON()
+    if (findInkErr(json)) throw new Error('Pair lookup failed')
+    const v = this.unwrapResult(json)
+    if (v === null || v === undefined) return { status: 'none' }
+    if (typeof v === 'string') {
+      if (v === ZERO_ACCOUNT_HEX || v === ZERO_ACCOUNT_SS58) {
+        return { status: 'none' }
+      }
+      if (isValidSubstrateAddress(v)) return { status: 'exists', address: v }
+    }
+    throw new Error('Pair lookup returned an unreadable value')
+  }
+
+  /**
+   * Create the pair in the factory (permissionless) when it does not exist.
+   * Idempotent: an existing pair is returned without sending anything. The
+   * pair must be visible in the factory once the transaction is finalized.
+   */
+  async createPair(
+    tokenA: string,
+    tokenB: string,
+    account: InjectedAccountWithMeta
+  ): Promise<string> {
+    if (!this.api || !this.factoryContract) {
+      throw new Error('Not connected or contracts not set')
+    }
+    if (tokenA === tokenB) {
+      throw new Error('Both sides of the pool are the same token')
+    }
+    const before = await this.getPairStatus(tokenA, tokenB)
+    if (before.status === 'exists') return before.address
+
+    await this.sendTx(
+      this.factoryContract,
+      'createPair',
+      account.address,
+      [tokenA, tokenB],
+      { describeError: describeFactoryError }
+    )
+
+    const after = await this.getPairStatus(tokenA, tokenB)
+    if (after.status !== 'exists') {
+      throw new Error(
+        'The pool was not created: the factory still has no pair for these tokens.'
+      )
+    }
+    return after.address
+  }
+
+  /**
+   * Total number of deployed pairs from factory
    * ABI label: all_pairs_length → JS: allPairsLength
    */
   async allPairsLength(): Promise<number> {
@@ -771,20 +980,21 @@ class ContractService {
 
     try {
       const caller = path[0]
-      // For a simple 2-hop path, get reserves from the pair and compute
+      // Single-hop path: reserves come from the pair itself.
       const pairAddress = await this.getPair(path[0], path[1])
       if (!pairAddress) return null
 
       const reserves = await this.getReserves(pairAddress)
       if (!reserves) return null
 
-      // BUG-01 FIX: pair stores reserves in canonical order (token0 < token1 by
-      // address). We must swap them when path[0] is the canonical token_1 so that
-      // reserve_in corresponds to the token being sold and reserve_out to the token
-      // being bought — matching the router contract's expectation.
+      // Pair stores reserves in canonical order (token0 < token1 by address):
+      // swap them when path[0] is the canonical token_1 so reserve_in is the
+      // token being sold. If token_0 cannot be read there is no safe
+      // orientation, so there is no quote.
       const pairToken0 = await this.getPairToken0(pairAddress)
+      if (!pairToken0 || !isValidSubstrateAddress(pairToken0)) return null
       const { reserveIn, reserveOut } = normalizeReservesForPath(
-        pairToken0 ?? path[0],
+        pairToken0,
         path[0],
         reserves.reserve0,
         reserves.reserve1
@@ -815,6 +1025,364 @@ class ContractService {
   }
 
   /**
+   * Router price-impact cap (`get_max_price_impact_bps`). Read from the chain
+   * and cached briefly; the default is used only when the read fails.
+   */
+  async getRouterMaxPriceImpactBps(): Promise<number> {
+    const now = Date.now()
+    if (this.routerCap && now - this.routerCap.at < ROUTER_CAP_TTL_MS) {
+      return this.routerCap.bps
+    }
+    try {
+      if (!this.api || !this.routerContract) throw new Error('not connected')
+      const caller = this.contracts?.router || ''
+      const { result, output } =
+        await this.routerContract.query.getMaxPriceImpactBps(caller, {
+          gasLimit: this.makeDryGas()
+        })
+      if (!result.isOk || !output) throw new Error('read failed')
+      const json = output.toJSON()
+      if (findInkErr(json)) throw new Error('read failed')
+      const v = Number(this.unwrapResult(json))
+      if (!Number.isInteger(v) || v <= 0 || v > 10_000) {
+        throw new Error('unreadable cap')
+      }
+      this.routerCap = { bps: v, at: now }
+      return v
+    } catch {
+      return DEFAULT_MAX_PRICE_IMPACT_BPS
+    }
+  }
+
+  /**
+   * Fail-closed swap quote for a single-hop path. Every input of the result
+   * comes from a successful chain read: a failed lookup, reserves read,
+   * token_0 read or router read yields `ok: false` (never a guessed
+   * orientation, never a default price impact).
+   */
+  async quoteSwap(amountIn: string, path: string[]): Promise<SwapQuoteResult> {
+    const fail = (
+      reason: SwapQuoteFailure,
+      message: string
+    ): SwapQuoteResult => ({ ok: false, reason, message })
+
+    if (path.length !== 2 || !path.every(a => isValidSubstrateAddress(a))) {
+      return fail('INVALID_PATH', 'This token pair cannot be routed.')
+    }
+    try {
+      if (!this.isConnected || !this.api) {
+        if (!(await this.connect(NETWORK.name))) {
+          return fail('READ_FAILED', 'Could not reach the network.')
+        }
+      }
+      if (!this.api || !this.routerContract || !this.factoryContract) {
+        return fail('READ_FAILED', 'Contracts are not configured.')
+      }
+      const pair = await this.getPairStatus(path[0], path[1])
+      if (pair.status === 'none') {
+        return fail('NO_PAIR', 'There is no pool for this pair.')
+      }
+      const pairContract = this.newContract(
+        this.api,
+        PairABI as any,
+        pair.address
+      )
+      const [reservesQ, token0Q] = await Promise.all([
+        pairContract.query.getReserves(pair.address, {
+          gasLimit: this.makeDryGas()
+        }),
+        pairContract.query.token0(pair.address, {
+          gasLimit: this.makeDryGas()
+        })
+      ])
+      if (!reservesQ.result.isOk || !reservesQ.output) {
+        return fail('READ_FAILED', 'Could not read the pool reserves.')
+      }
+      if (!token0Q.result.isOk || !token0Q.output) {
+        return fail('READ_FAILED', 'Could not read the pool token order.')
+      }
+      const rj = reservesQ.output.toJSON() as any
+      const rdata = rj?.ok ?? rj
+      if (findInkErr(rj) || !Array.isArray(rdata) || rdata.length < 2) {
+        return fail('READ_FAILED', 'Could not read the pool reserves.')
+      }
+      const token0 = this.unwrapResult(token0Q.output.toJSON())
+      if (
+        findInkErr(token0Q.output.toJSON()) ||
+        typeof token0 !== 'string' ||
+        !isValidSubstrateAddress(token0)
+      ) {
+        return fail('READ_FAILED', 'Could not read the pool token order.')
+      }
+      const r0 = BigInt(String(rdata[0]).replace(/,/g, ''))
+      const r1 = BigInt(String(rdata[1]).replace(/,/g, ''))
+      const { reserveIn, reserveOut } = normalizeReservesForPath(
+        token0,
+        path[0],
+        r0.toString(),
+        r1.toString()
+      )
+      const ZERO = BigInt(0)
+      if (reserveIn <= ZERO || reserveOut <= ZERO) {
+        return fail('NO_LIQUIDITY', 'This pool has no liquidity yet.')
+      }
+
+      const { result, output } = await this.routerContract.query.getAmountOut(
+        path[0],
+        { gasLimit: this.makeDryGas() },
+        amountIn,
+        reserveIn.toString(),
+        reserveOut.toString()
+      )
+      if (!result.isOk || !output) {
+        return fail('READ_FAILED', 'Could not read the router quote.')
+      }
+      const oj = output.toJSON()
+      const routerErr = findInkErr(oj)
+      if (routerErr) {
+        const variant = (inkErrVariant(routerErr) || '').toLowerCase()
+        return variant.startsWith('insufficient')
+          ? fail('NO_LIQUIDITY', 'Not enough liquidity for this trade.')
+          : fail('READ_FAILED', 'The router could not quote this trade.')
+      }
+      const raw = String(this.unwrapResult(oj) ?? '').replace(/,/g, '')
+      // polkadot.js renders a u128 above 2^52 as a 0x-prefixed hex string.
+      if (!/^\d+$/.test(raw) && !/^0x[0-9a-fA-F]+$/.test(raw)) {
+        return fail('READ_FAILED', 'The router could not quote this trade.')
+      }
+      const aOut = BigInt(raw)
+      if (aOut === ZERO) {
+        return fail('NO_LIQUIDITY', 'Not enough liquidity for this trade.')
+      }
+      const aIn = BigInt(amountIn)
+      const BPS = BigInt(10000)
+      const den = aIn * reserveOut
+      const num = aOut * reserveIn
+      const impactBps = den > num ? ((den - num) * BPS) / den : ZERO
+      const routerImpactBps = Number((aIn * BPS) / (reserveIn + aIn))
+      const maxImpactBps = await this.getRouterMaxPriceImpactBps()
+      return {
+        ok: true,
+        amountIn,
+        amountOut: aOut.toString(),
+        priceImpactPct: Number(impactBps) / 100,
+        routerImpactBps,
+        maxImpactBps,
+        pairAddress: pair.address,
+        reserveIn: reserveIn.toString(),
+        reserveOut: reserveOut.toString()
+      }
+    } catch (error) {
+      console.error('Error quoting swap:', error)
+      return fail('READ_FAILED', 'Could not read the pool. Try again.')
+    }
+  }
+
+  /**
+   * Token decimals read on-chain (`token_decimals`). Throws when unreadable
+   * or not a sane integer: callers must not substitute a default scale.
+   */
+  async getTokenDecimals(tokenAddress: string): Promise<number> {
+    if (!this.api) throw new Error('Not connected to blockchain')
+    const contract =
+      this.getWNativeContract(tokenAddress) ||
+      this.getTokenContract(tokenAddress)
+    if (!contract) throw new Error(`Invalid token address: ${tokenAddress}`)
+    const { result, output } = await contract.query.tokenDecimals(
+      tokenAddress,
+      { gasLimit: this.makeDryGas() }
+    )
+    if (!result.isOk || !output) {
+      throw new Error(`Token decimals read failed for ${tokenAddress}`)
+    }
+    const json = output.toJSON()
+    if (findInkErr(json)) {
+      throw new Error(`Token decimals read failed for ${tokenAddress}`)
+    }
+    const n = Number(this.unwrapResult(json))
+    if (!Number.isInteger(n) || n < 0 || n > 36) {
+      throw new Error(`Token decimals unreadable for ${tokenAddress}`)
+    }
+    return n
+  }
+
+  /**
+   * Dry-run + node fee estimate of a router call, without sending anything.
+   * Mirrors the pipeline's guard: free balance must cover fee + native value
+   * + storage deposit charge + existential deposit.
+   */
+  private async estimateRouterFee(
+    method: string,
+    address: string,
+    args: unknown[],
+    value?: string
+  ): Promise<FeeEstimateResult> {
+    const unavailable = (reason: string, message: string): FeeEstimateResult => ({
+      status: 'unavailable',
+      reason,
+      message
+    })
+    try {
+      if (!this.api || !this.routerContract) {
+        return unavailable('NOT_READY', 'Not connected.')
+      }
+      const contract = this.routerContract as any
+      const valueOpt = value !== undefined ? { value } : {}
+      const dry = await contract.query[method](
+        address,
+        { gasLimit: this.makeDryGas(), storageDepositLimit: null, ...valueOpt },
+        ...args
+      )
+      try {
+        assertDryRunOk(this.api, dry, describeRouterError)
+      } catch (err) {
+        return unavailable(
+          'WOULD_FAIL',
+          err instanceof Error ? err.message : 'The call would fail.'
+        )
+      }
+      const required = readWeight(dry?.gasRequired)
+      if (!required) return unavailable('NO_GAS', 'No gas estimate.')
+      const gasLimit = withGasMargin(required)
+      const tx = contract.tx[method](
+        {
+          gasLimit: this.api.registry.createType('WeightV2', gasLimit),
+          storageDepositLimit: null,
+          ...valueOpt
+        },
+        ...args
+      )
+      const [info, account] = await Promise.all([
+        tx.paymentInfo(address),
+        (this.api.query as any).system.account(address)
+      ])
+      const big = (v: any): bigint => BigInt(String(v?.toString?.() ?? v).replace(/,/g, ''))
+      const partialFee = big(info?.partialFee)
+      const freeBalance = big(account?.data?.free)
+      const existentialDeposit = big(
+        (this.api.consts as any)?.balances?.existentialDeposit
+      )
+      const sd = dry?.storageDeposit
+      const storage = sd?.isCharge ? big(sd.asCharge) : BigInt(0)
+      const requiredFree =
+        partialFee + BigInt(value ?? '0') + storage + existentialDeposit
+      return {
+        status: 'ok',
+        estimate: {
+          partialFee,
+          requiredFree,
+          freeBalance,
+          existentialDeposit,
+          sufficient: freeBalance >= requiredFree
+        }
+      }
+    } catch {
+      return unavailable('ESTIMATE_FAILED', 'Could not estimate the network fee.')
+    }
+  }
+
+  /** Network fee of a swap (min output 0: only the cost is being measured). */
+  async estimateSwapFee(p: SwapFeeParams): Promise<FeeEstimateResult> {
+    try {
+      const router = this.contracts?.router
+      if (p.method !== 'swapExactNativeForTokens') {
+        if (!router) throw new Error('no router')
+        const allowance = await this.getAllowance(
+          p.path[0],
+          p.address,
+          router
+        )
+        if (BigInt(allowance) < BigInt(p.amountIn)) {
+          return {
+            status: 'unavailable',
+            reason: 'NEEDS_APPROVAL',
+            message: 'The fee is estimated once the approval is in place.'
+          }
+        }
+      }
+    } catch {
+      return {
+        status: 'unavailable',
+        reason: 'ESTIMATE_FAILED',
+        message: 'Could not estimate the network fee.'
+      }
+    }
+    const dl = deadlineToMs(p.deadline)
+    return p.method === 'swapExactNativeForTokens'
+      ? this.estimateRouterFee(
+          p.method,
+          p.address,
+          ['0', p.path, p.to, dl],
+          p.amountIn
+        )
+      : this.estimateRouterFee(p.method, p.address, [
+          p.amountIn,
+          '0',
+          p.path,
+          p.to,
+          dl
+        ])
+  }
+
+  /** Network fee of an add-liquidity call (minimums 0: cost only). */
+  async estimateAddLiquidityFee(
+    p: AddLiquidityFeeParams
+  ): Promise<FeeEstimateResult> {
+    const router = this.contracts?.router
+    const tokenLegs: Array<[string, string]> = p.nativeSide
+      ? [
+          p.nativeSide === 'A'
+            ? [p.tokenB, p.amountB]
+            : [p.tokenA, p.amountA]
+        ]
+      : [
+          [p.tokenA, p.amountA],
+          [p.tokenB, p.amountB]
+        ]
+    try {
+      if (!router) throw new Error('no router')
+      for (const [token, amount] of tokenLegs) {
+        const allowance = await this.getAllowance(token, p.address, router)
+        if (BigInt(allowance) < BigInt(amount)) {
+          return {
+            status: 'unavailable',
+            reason: 'NEEDS_APPROVAL',
+            message: 'The fee is estimated once the approvals are in place.'
+          }
+        }
+      }
+    } catch {
+      return {
+        status: 'unavailable',
+        reason: 'ESTIMATE_FAILED',
+        message: 'Could not estimate the network fee.'
+      }
+    }
+    const dl = deadlineToMs(p.deadline)
+    if (p.nativeSide) {
+      const token = p.nativeSide === 'A' ? p.tokenB : p.tokenA
+      const tokenAmt = p.nativeSide === 'A' ? p.amountB : p.amountA
+      const nativeAmt = p.nativeSide === 'A' ? p.amountA : p.amountB
+      return this.estimateRouterFee(
+        'addLiquidityNative',
+        p.address,
+        [token, tokenAmt, '0', '0', p.to, dl],
+        nativeAmt
+      )
+    }
+    return this.estimateRouterFee('addLiquidity', p.address, [
+      p.tokenA,
+      p.tokenB,
+      p.amountA,
+      p.amountB,
+      '0',
+      '0',
+      p.to,
+      dl
+    ])
+  }
+
+  /**
    * Execute swap
    * ABI label: swap_exact_tokens_for_tokens → JS: swapExactTokensForTokens
    * Deadline MUST be in milliseconds (chain uses ms timestamps)
@@ -832,58 +1400,19 @@ class ContractService {
     }
 
     try {
-      const signer = getSignerFor(account.address)
       const contracts = this.contracts
       if (!contracts) throw new Error('Contracts not initialized')
 
       // Approve input token only if allowance is insufficient
-      const currentAllowance = await this.getAllowance(
-        path[0],
-        account.address,
-        contracts.router
-      )
-      const approved =
-        BigInt(currentAllowance) >= BigInt(amountIn) ||
-        (await this.approveToken(path[0], contracts.router, amountIn, account))
-      if (!approved) throw new Error('Failed to approve token')
+      await this.ensureAllowance(path[0], contracts.router, amountIn, account)
 
-      // Use deadline in ms
-      const deadlineMs = deadline > 1e12 ? deadline : deadline * 1000
-
-      const { gasRequired } =
-        await this.routerContract.query.swapExactTokensForTokens(
-          account.address,
-          { gasLimit: this.makeDryGas() },
-          amountIn,
-          amountOutMin,
-          path,
-          to,
-          deadlineMs
-        )
-
-      return await new Promise((resolve, reject) => {
-        if (!this.routerContract) {
-          reject(new Error('Router not initialized'))
-          return
-        }
-        this.routerContract.tx
-          .swapExactTokensForTokens(
-            { gasLimit: gasRequired, storageDepositLimit: null },
-            amountIn,
-            amountOutMin,
-            path,
-            to,
-            deadlineMs
-          )
-          .signAndSend(account.address, { signer }, (result: any) => {
-            if (result.dispatchError) {
-              reject(new Error(result.dispatchError.toString()))
-            } else if (result.status.isFinalized) {
-              resolve(result.txHash.toHex())
-            }
-          })
-          .catch(reject)
-      })
+      return await this.sendRouterTx('swapExactTokensForTokens', account, [
+        amountIn,
+        amountOutMin,
+        path,
+        to,
+        deadlineToMs(deadline)
+      ])
     } catch (error) {
       console.error('Error executing swap:', error)
       throw error
@@ -910,94 +1439,34 @@ class ContractService {
     }
 
     try {
-      const signer = getSignerFor(account.address)
       const contracts = this.contracts
       if (!contracts) throw new Error('Contracts not initialized')
 
-      // Only approve if current allowance is insufficient (avoids redundant signatures)
-      const [allowanceA, allowanceB] = await Promise.all([
-        this.getAllowance(tokenA, account.address, contracts.router),
-        this.getAllowance(tokenB, account.address, contracts.router)
+      // Only approve if current allowance is insufficient (avoids redundant
+      // signatures). Sequential: each approval finalizes before the next.
+      await this.ensureAllowance(
+        tokenA,
+        contracts.router,
+        amountADesired,
+        account
+      )
+      await this.ensureAllowance(
+        tokenB,
+        contracts.router,
+        amountBDesired,
+        account
+      )
+
+      return await this.sendRouterTx('addLiquidity', account, [
+        tokenA,
+        tokenB,
+        amountADesired,
+        amountBDesired,
+        amountAMin,
+        amountBMin,
+        to,
+        deadlineToMs(deadline)
       ])
-      if (BigInt(allowanceA) < BigInt(amountADesired)) {
-        await this.approveToken(
-          tokenA,
-          contracts.router,
-          amountADesired,
-          account
-        )
-      }
-      if (BigInt(allowanceB) < BigInt(amountBDesired)) {
-        await this.approveToken(
-          tokenB,
-          contracts.router,
-          amountBDesired,
-          account
-        )
-      }
-
-      const deadlineMs = deadline > 1e12 ? deadline : deadline * 1000
-
-      const { gasRequired, output: dryOutput } =
-        await this.routerContract.query.addLiquidity(
-          account.address,
-          { gasLimit: this.makeDryGas() },
-          tokenA,
-          tokenB,
-          amountADesired,
-          amountBDesired,
-          amountAMin,
-          amountBMin,
-          to,
-          deadlineMs
-        )
-
-      // Detect contract-level errors before signing (ink! Err variant in dry-run output)
-      if (dryOutput) {
-        const dryJson = (dryOutput as any).toJSON?.() as any
-        const dryErr = dryJson?.err ?? dryJson?.Err
-        if (dryErr !== undefined && dryErr !== null) {
-          const errName =
-            typeof dryErr === 'string' ? dryErr : JSON.stringify(dryErr)
-          // Check for common causes and give actionable messages
-          if (
-            errName.toLowerCase().includes('insufficientbalance') ||
-            errName.toLowerCase().includes('balance')
-          ) {
-            throw new Error(
-              `Saldo insuficiente de tokens para adicionar liquidez (${errName})`
-            )
-          }
-          throw new Error(`addLiquidity reverteria na chain: ${errName}`)
-        }
-      }
-
-      return await new Promise((resolve, reject) => {
-        if (!this.routerContract) {
-          reject(new Error('Router not initialized'))
-          return
-        }
-        this.routerContract.tx
-          .addLiquidity(
-            { gasLimit: gasRequired, storageDepositLimit: null },
-            tokenA,
-            tokenB,
-            amountADesired,
-            amountBDesired,
-            amountAMin,
-            amountBMin,
-            to,
-            deadlineMs
-          )
-          .signAndSend(account.address, { signer }, (result: any) => {
-            if (result.dispatchError) {
-              reject(new Error(this.decodeDispatchError(result.dispatchError)))
-            } else if (result.status.isFinalized) {
-              resolve(result.txHash.toHex())
-            }
-          })
-          .catch(reject)
-      })
     } catch (error) {
       console.error('Error adding liquidity:', error)
       throw error
@@ -1023,7 +1492,6 @@ class ContractService {
     }
 
     try {
-      const signer = getSignerFor(account.address)
       const contracts = this.contracts
       if (!contracts) throw new Error('Contracts not initialized')
 
@@ -1033,45 +1501,15 @@ class ContractService {
       // here would (a) waste gas, (b) consume an extra nonce immediately before
       // the removeLiquidity signAndSend, producing a nonce race that causes
       // "1010: Invalid Transaction: bad signature" on repeated remove calls.
-      const deadlineMs = deadline > 1e12 ? deadline : deadline * 1000
-
-      const { gasRequired } = await this.routerContract.query.removeLiquidity(
-        account.address,
-        { gasLimit: this.makeDryGas() },
+      return await this.sendRouterTx('removeLiquidity', account, [
         tokenA,
         tokenB,
         liquidity,
         amountAMin,
         amountBMin,
         to,
-        deadlineMs
-      )
-
-      return await new Promise((resolve, reject) => {
-        if (!this.routerContract) {
-          reject(new Error('Router not initialized'))
-          return
-        }
-        this.routerContract.tx
-          .removeLiquidity(
-            { gasLimit: gasRequired, storageDepositLimit: null },
-            tokenA,
-            tokenB,
-            liquidity,
-            amountAMin,
-            amountBMin,
-            to,
-            deadlineMs
-          )
-          .signAndSend(account.address, { signer }, (result: any) => {
-            if (result.dispatchError) {
-              reject(new Error(result.dispatchError.toString()))
-            } else if (result.status.isFinalized) {
-              resolve(result.txHash.toHex())
-            }
-          })
-          .catch(reject)
-      })
+        deadlineToMs(deadline)
+      ])
     } catch (error) {
       console.error('Error removing liquidity:', error)
       throw error
@@ -1105,51 +1543,12 @@ class ContractService {
     }
 
     try {
-      const signer = getSignerFor(account.address)
-      const deadlineMs = deadline > 1e12 ? deadline : deadline * 1000
-
-      const { gasRequired } =
-        await this.routerContract.query.swapExactNativeForTokens(
-          account.address,
-          { gasLimit: this.makeDryGas(), value: amountIn },
-          amountOutMin,
-          path,
-          to,
-          deadlineMs
-        )
-
-      return await new Promise((resolve, reject) => {
-        if (!this.routerContract) {
-          reject(new Error('Router not initialized'))
-          return
-        }
-        this.routerContract.tx
-          .swapExactNativeForTokens(
-            {
-              gasLimit: gasRequired,
-              storageDepositLimit: null,
-              value: amountIn
-            },
-            amountOutMin,
-            path,
-            to,
-            deadlineMs
-          )
-          .signAndSend(
-            account.address,
-            { signer },
-            (result: any) => {
-              if (result.dispatchError) {
-                reject(
-                  new Error(this.decodeDispatchError(result.dispatchError))
-                )
-              } else if (result.status.isFinalized) {
-                resolve(result.txHash.toHex())
-              }
-            }
-          )
-          .catch(reject)
-      })
+      return await this.sendRouterTx(
+        'swapExactNativeForTokens',
+        account,
+        [amountOutMin, path, to, deadlineToMs(deadline)],
+        amountIn
+      )
     } catch (error) {
       console.error('Error executing native swap:', error)
       throw error
@@ -1174,62 +1573,18 @@ class ContractService {
     }
 
     try {
-      const signer = getSignerFor(account.address)
       const contracts = this.contracts
       if (!contracts) throw new Error('Contracts not initialized')
 
-      const currentAllowance = await this.getAllowance(
-        path[0],
-        account.address,
-        contracts.router
-      )
-      const approved =
-        BigInt(currentAllowance) >= BigInt(amountIn) ||
-        (await this.approveToken(path[0], contracts.router, amountIn, account))
-      if (!approved) throw new Error('Failed to approve token')
+      await this.ensureAllowance(path[0], contracts.router, amountIn, account)
 
-      const deadlineMs = deadline > 1e12 ? deadline : deadline * 1000
-
-      const { gasRequired } =
-        await this.routerContract.query.swapExactTokensForNative(
-          account.address,
-          { gasLimit: this.makeDryGas() },
-          amountIn,
-          amountOutMin,
-          path,
-          to,
-          deadlineMs
-        )
-
-      return await new Promise((resolve, reject) => {
-        if (!this.routerContract) {
-          reject(new Error('Router not initialized'))
-          return
-        }
-        this.routerContract.tx
-          .swapExactTokensForNative(
-            { gasLimit: gasRequired, storageDepositLimit: null },
-            amountIn,
-            amountOutMin,
-            path,
-            to,
-            deadlineMs
-          )
-          .signAndSend(
-            account.address,
-            { signer },
-            (result: any) => {
-              if (result.dispatchError) {
-                reject(
-                  new Error(this.decodeDispatchError(result.dispatchError))
-                )
-              } else if (result.status.isFinalized) {
-                resolve(result.txHash.toHex())
-              }
-            }
-          )
-          .catch(reject)
-      })
+      return await this.sendRouterTx('swapExactTokensForNative', account, [
+        amountIn,
+        amountOutMin,
+        path,
+        to,
+        deadlineToMs(deadline)
+      ])
     } catch (error) {
       console.error('Error executing tokens-for-native swap:', error)
       throw error
@@ -1256,95 +1611,29 @@ class ContractService {
     }
 
     try {
-      const signer = getSignerFor(account.address)
       const contracts = this.contracts
       if (!contracts) throw new Error('Contracts not initialized')
 
-      const allowance = await this.getAllowance(
+      await this.ensureAllowance(
         token,
-        account.address,
-        contracts.router
-      )
-      if (BigInt(allowance) < BigInt(amountTokenDesired)) {
-        await this.approveToken(
-          token,
-          contracts.router,
-          amountTokenDesired,
-          account
-        )
-      }
-
-      const deadlineMs = deadline > 1e12 ? deadline : deadline * 1000
-
-      const {
-        result: dryResult,
-        gasRequired,
-        output: dryOutput
-      } = await this.routerContract.query.addLiquidityNative(
-        account.address,
-        { gasLimit: this.makeDryGas(), value: amountNativeDesired },
-        token,
+        contracts.router,
         amountTokenDesired,
-        amountTokenMin,
-        amountNativeMin,
-        to,
-        deadlineMs
+        account
       )
 
-      if (dryResult.isErr) {
-        throw new Error(this.decodeDispatchError(dryResult.asErr))
-      }
-      if (dryOutput) {
-        let dryJson = dryOutput.toJSON() as any
-        while (
-          dryJson &&
-          typeof dryJson === 'object' &&
-          ('ok' in dryJson || 'Ok' in dryJson)
-        ) {
-          dryJson = 'ok' in dryJson ? dryJson.ok : dryJson.Ok
-        }
-        const dryErr = dryJson?.err ?? dryJson?.Err
-        if (dryErr !== undefined && dryErr !== null) {
-          const errName =
-            typeof dryErr === 'string' ? dryErr : JSON.stringify(dryErr)
-          throw new Error(`addLiquidityNative reverteria na chain: ${errName}`)
-        }
-      }
-
-      return await new Promise((resolve, reject) => {
-        if (!this.routerContract) {
-          reject(new Error('Router not initialized'))
-          return
-        }
-        this.routerContract.tx
-          .addLiquidityNative(
-            {
-              gasLimit: gasRequired,
-              storageDepositLimit: null,
-              value: amountNativeDesired
-            },
-            token,
-            amountTokenDesired,
-            amountTokenMin,
-            amountNativeMin,
-            to,
-            deadlineMs
-          )
-          .signAndSend(
-            account.address,
-            { signer },
-            (result: any) => {
-              if (result.dispatchError) {
-                reject(
-                  new Error(this.decodeDispatchError(result.dispatchError))
-                )
-              } else if (result.status.isFinalized) {
-                resolve(result.txHash.toHex())
-              }
-            }
-          )
-          .catch(reject)
-      })
+      return await this.sendRouterTx(
+        'addLiquidityNative',
+        account,
+        [
+          token,
+          amountTokenDesired,
+          amountTokenMin,
+          amountNativeMin,
+          to,
+          deadlineToMs(deadline)
+        ],
+        amountNativeDesired
+      )
     } catch (error) {
       console.error('Error adding native liquidity:', error)
       throw error
@@ -1371,51 +1660,14 @@ class ContractService {
     }
 
     try {
-      const signer = getSignerFor(account.address)
-      const deadlineMs = deadline > 1e12 ? deadline : deadline * 1000
-
-      const { gasRequired } =
-        await this.routerContract.query.removeLiquidityNative(
-          account.address,
-          { gasLimit: this.makeDryGas() },
-          token,
-          liquidity,
-          amountTokenMin,
-          amountNativeMin,
-          to,
-          deadlineMs
-        )
-
-      return await new Promise((resolve, reject) => {
-        if (!this.routerContract) {
-          reject(new Error('Router not initialized'))
-          return
-        }
-        this.routerContract.tx
-          .removeLiquidityNative(
-            { gasLimit: gasRequired, storageDepositLimit: null },
-            token,
-            liquidity,
-            amountTokenMin,
-            amountNativeMin,
-            to,
-            deadlineMs
-          )
-          .signAndSend(
-            account.address,
-            { signer },
-            (result: any) => {
-              if (result.dispatchError) {
-                reject(
-                  new Error(this.decodeDispatchError(result.dispatchError))
-                )
-              } else if (result.status.isFinalized) {
-                resolve(result.txHash.toHex())
-              }
-            }
-          )
-          .catch(reject)
-      })
+      return await this.sendRouterTx('removeLiquidityNative', account, [
+        token,
+        liquidity,
+        amountTokenMin,
+        amountNativeMin,
+        to,
+        deadlineToMs(deadline)
+      ])
     } catch (error) {
       console.error('Error removing native liquidity:', error)
       throw error
@@ -1437,35 +1689,14 @@ class ContractService {
     if (!contract) throw new Error('WNative contract not available')
 
     try {
-      const signer = getSignerFor(account.address)
-
-      const { gasRequired } = await contract.query.deposit(account.address, {
-        gasLimit: this.makeDryGas(),
-        value: amount
-      })
-
-      return await new Promise((resolve, reject) => {
-        contract.tx
-          .deposit({
-            gasLimit: gasRequired,
-            storageDepositLimit: null,
-            value: amount
-          })
-          .signAndSend(
-            account.address,
-            { signer },
-            (result: any) => {
-              if (result.dispatchError) {
-                reject(
-                  new Error(this.decodeDispatchError(result.dispatchError))
-                )
-              } else if (result.status.isFinalized) {
-                resolve(result.txHash.toHex())
-              }
-            }
-          )
-          .catch(reject)
-      })
+      const { txHash } = await this.sendTx(
+        contract,
+        'deposit',
+        account.address,
+        [],
+        { value: amount }
+      )
+      return txHash
     } catch (error) {
       console.error('Error wrapping native:', error)
       throw error
@@ -1483,35 +1714,13 @@ class ContractService {
     if (!contract) throw new Error('WNative contract not available')
 
     try {
-      const signer = getSignerFor(account.address)
-
-      const { gasRequired } = await contract.query.withdraw(
+      const { txHash } = await this.sendTx(
+        contract,
+        'withdraw',
         account.address,
-        { gasLimit: this.makeDryGas() },
-        amount
+        [amount]
       )
-
-      return await new Promise((resolve, reject) => {
-        contract.tx
-          .withdraw(
-            { gasLimit: gasRequired, storageDepositLimit: null },
-            amount
-          )
-          .signAndSend(
-            account.address,
-            { signer },
-            (result: any) => {
-              if (result.dispatchError) {
-                reject(
-                  new Error(this.decodeDispatchError(result.dispatchError))
-                )
-              } else if (result.status.isFinalized) {
-                resolve(result.txHash.toHex())
-              }
-            }
-          )
-          .catch(reject)
-      })
+      return txHash
     } catch (error) {
       console.error('Error unwrapping native:', error)
       throw error
@@ -1526,9 +1735,9 @@ class ContractService {
   // ========================================
 
   /**
-   * Dry-run `method` (surfacing contract errors before the wallet prompt),
-   * then sign/send it and resolve with the tx hash only once the block is
-   * FINALIZED. Rejects on dispatchError and on dropped/invalid/usurped.
+   * Staking write through the shared pipeline (dry-run surfaces contract
+   * errors before the wallet prompt; resolves the tx hash only once the
+   * block is FINALIZED; every terminal status settles).
    */
   private async sendStakingTx(
     method: string,
@@ -1540,60 +1749,18 @@ class ContractService {
     if (!this.api || !contract) {
       throw new Error('Staking contract not connected')
     }
-    const signer = getSignerFor(account.address)
-    const withValue = value !== undefined ? { value } : {}
-
-    const {
-      result: dryResult,
-      gasRequired,
-      output: dryOutput
-    } = await contract.query[method](
+    const { txHash } = await this.sendTx(
+      contract,
+      method,
       account.address,
-      { gasLimit: this.makeDryGas(), ...withValue },
-      ...args
-    )
-    if (dryResult?.isErr) {
-      throw new Error(this.decodeDispatchError(dryResult.asErr))
-    }
-    const dryErr = dryOutput ? inkError(dryOutput.toJSON()) : null
-    if (dryErr) throw new Error(describeStakingError(dryErr))
-
-    return await new Promise<string>((resolve, reject) => {
-      let unsub: (() => void) | null = null
-      let done = false
-      const finish = (fn: () => void) => {
-        if (done) return
-        done = true
-        fn()
-        if (unsub) unsub()
+      args,
+      {
+        value,
+        describeError: (_err, variant) =>
+          describeStakingError(variant.split('.')[0])
       }
-      contract.tx[method](
-        { gasLimit: gasRequired, storageDepositLimit: null, ...withValue },
-        ...args
-      )
-        .signAndSend(account.address, { signer }, (result: any) => {
-          if (result.dispatchError) {
-            finish(() =>
-              reject(new Error(this.decodeDispatchError(result.dispatchError)))
-            )
-          } else if (
-            result.status?.isInvalid ||
-            result.status?.isDropped ||
-            result.status?.isUsurped
-          ) {
-            finish(() =>
-              reject(new Error('Transaction dropped or invalid — not included.'))
-            )
-          } else if (result.status?.isFinalized) {
-            finish(() => resolve(result.txHash.toHex()))
-          }
-        })
-        .then((u: () => void) => {
-          unsub = u
-          if (done) u()
-        })
-        .catch((err: unknown) => finish(() => reject(err)))
-    })
+    )
+    return txHash
   }
 
   /**
@@ -1933,63 +2100,26 @@ class ContractService {
     if (!this.isValidAddress(vaultAddress)) {
       throw new Error('Copy vault is not deployed on-chain')
     }
-    const signer = getSignerFor(account.address)
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const vault: any = this.newContract(
       this.api,
       CopyVaultABI as any,
       vaultAddress
     )
-    const valueOpt = call.value !== undefined ? { value: call.value } : {}
-
-    const {
-      result: dryResult,
-      gasRequired,
-      output: dryOutput
-    } = await vault.query[method](
+    // Fund-moving: resolves ONLY on finality. The finalized block hash is
+    // part of the proof the API verifies before crediting.
+    const { txHash, blockHash } = await this.sendTx(
+      vault,
+      method,
       account.address,
-      { gasLimit: this.makeDryGas(), storageDepositLimit: null, ...valueOpt },
-      ...call.args
+      call.args,
+      {
+        value: call.value,
+        describeError: (_err, variant) =>
+          `CopyVault.${method} would revert on-chain: ${variant}`
+      }
     )
-    if (dryResult.isErr) {
-      throw new Error(this.decodeDispatchError(dryResult.asErr))
-    }
-    if (dryOutput) {
-      let dryJson = dryOutput.toJSON() as any
-      while (
-        dryJson &&
-        typeof dryJson === 'object' &&
-        ('ok' in dryJson || 'Ok' in dryJson)
-      ) {
-        dryJson = 'ok' in dryJson ? dryJson.ok : dryJson.Ok
-      }
-      const dryErr = dryJson?.err ?? dryJson?.Err
-      if (dryErr !== undefined && dryErr !== null) {
-        const errName =
-          typeof dryErr === 'string' ? dryErr : JSON.stringify(dryErr)
-        throw new Error(`CopyVault.${method} would revert on-chain: ${errName}`)
-      }
-    }
-
-    return await new Promise((resolve, reject) => {
-      vault.tx[method](
-        { gasLimit: gasRequired, storageDepositLimit: null, ...valueOpt },
-        ...call.args
-      )
-        .signAndSend(account.address, { signer }, (result: any) => {
-          if (result.dispatchError) {
-            reject(new Error(this.decodeDispatchError(result.dispatchError)))
-          } else if (result.status.isFinalized) {
-            // Fund-moving: resolve ONLY on finality. The finalized block hash
-            // is part of the proof the API verifies before crediting.
-            resolve({
-              txHash: result.txHash.toHex(),
-              blockHash: result.status.asFinalized.toHex()
-            })
-          }
-        })
-        .catch(reject)
-    })
+    return { txHash, blockHash }
   }
 
   /**
@@ -2117,49 +2247,18 @@ class ContractService {
     address: string,
     call: { value?: string; args: string[] }
   ): Promise<{ txHash: string; blockHash: string }> {
-    const signer = getSignerFor(address)
-    const valueOpt = call.value !== undefined ? { value: call.value } : {}
-    const {
-      result: dryResult,
-      gasRequired,
-      output: dryOutput
-    } = await contract.query[method](
+    // Fund-moving: resolves ONLY on finality (never isInBlock).
+    const { txHash, blockHash } = await this.sendTx(
+      contract,
+      method,
       address,
-      { gasLimit: this.makeDryGas(), storageDepositLimit: null, ...valueOpt },
-      ...call.args
+      call.args,
+      {
+        value: call.value,
+        describeError: err => describeSpotVaultError(err)
+      }
     )
-    if (dryResult.isErr) {
-      throw new Error(this.decodeDispatchError(dryResult.asErr))
-    }
-    if (dryOutput) {
-      let json = dryOutput.toJSON() as any
-      while (json && typeof json === 'object' && ('ok' in json || 'Ok' in json)) {
-        json = 'ok' in json ? json.ok : json.Ok
-      }
-      const err = json?.err ?? json?.Err
-      if (err !== undefined && err !== null) {
-        throw new Error(describeSpotVaultError(err))
-      }
-    }
-
-    return await new Promise((resolve, reject) => {
-      contract.tx[method](
-        { gasLimit: gasRequired, storageDepositLimit: null, ...valueOpt },
-        ...call.args
-      )
-        .signAndSend(address, { signer }, (result: any) => {
-          if (result.dispatchError) {
-            reject(new Error(this.decodeDispatchError(result.dispatchError)))
-          } else if (result.status.isFinalized) {
-            // Fund-moving: resolve ONLY on finality (never isInBlock).
-            resolve({
-              txHash: result.txHash.toHex(),
-              blockHash: result.status.asFinalized.toHex()
-            })
-          }
-        })
-        .catch(reject)
-    })
+    return { txHash, blockHash }
   }
   // ═══════════════════════ end SPOT SETTLEMENT VAULT ═══════════════
 }

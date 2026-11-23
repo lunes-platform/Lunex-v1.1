@@ -8,6 +8,7 @@ import styled from 'styled-components'
 import { AlertTriangle } from 'lucide-react'
 import { C, EASE_OUT, grotesk, tabular } from 'components/ui/kit'
 import { riseIn } from 'styles/motion'
+import { MAX_DEADLINE_MINUTES } from 'utils/txBounds'
 
 const PRESETS = [0.1, 0.5, 1]
 
@@ -143,7 +144,13 @@ const SwapSettings: React.FC<Props> = ({
     const v = raw.replace(/[^0-9]/g, '').slice(0, 4)
     setDl(v)
     const n = Number(v)
-    if (n >= 1 && n <= 4320) onDeadline(n)
+    if (n >= 1) {
+      // The transaction is built with at most MAX_DEADLINE_MINUTES: show the
+      // value that is actually used instead of an unreachable one.
+      const effective = Math.min(n, MAX_DEADLINE_MINUTES)
+      if (effective !== n) setDl(String(effective))
+      onDeadline(effective)
+    }
   }
 
   return (
@@ -186,6 +193,7 @@ const SwapSettings: React.FC<Props> = ({
       )}
       <Head>
         <strong>Transaction deadline</strong>
+        <span>Max {MAX_DEADLINE_MINUTES} min</span>
         <InputBox $w="120px">
           <input
             value={dl}

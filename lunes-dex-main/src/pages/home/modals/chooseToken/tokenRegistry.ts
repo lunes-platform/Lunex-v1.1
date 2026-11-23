@@ -1,10 +1,8 @@
-import { LUNES_TOKEN } from '../../../../utils/nativeToken'
+import { LUNES_TOKEN, wlunesAddress } from '../../../../utils/nativeToken'
 
 const TOKEN_ADDRESSES = {
-  WLUNES:
-    process.env.REACT_APP_TOKEN_WLUNES ||
-    process.env.REACT_APP_WNATIVE_CONTRACT ||
-    '',
+  // single resolved source (empty when the two WLUNES variables disagree)
+  WLUNES: wlunesAddress(),
   LUSDT: process.env.REACT_APP_TOKEN_LUSDT || '',
   LBTC: process.env.REACT_APP_TOKEN_LBTC || '',
   LETH: process.env.REACT_APP_TOKEN_LETH || '',

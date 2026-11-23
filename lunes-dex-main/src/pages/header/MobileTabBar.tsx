@@ -12,6 +12,8 @@ import {
 import { C, grotesk } from 'components/ui/kit'
 import { Dialog } from 'components/ui/Dialog'
 import { useIsMobile } from 'hooks/useMediaQuery'
+import { FEATURE_FLAGS, type FeatureFlags } from '../../config/featureFlags'
+import { isPathEnabled } from '../../routers/routeModes'
 import { MORE_NAV, activePrimary, inMore, isActive } from './nav'
 
 const Bar = styled.nav`
@@ -69,12 +71,20 @@ const SheetItem = styled.button<{ $active: boolean }>`
   }
 `
 
-const TABS: { key: string; label: string; to: string; Icon: LucideIcon }[] = [
+type TabDef = { key: string; label: string; to: string; Icon: LucideIcon }
+
+const ALL_TABS: TabDef[] = [
   { key: 'swap', label: 'Swap', to: '/swap', Icon: ArrowRightLeft },
   { key: 'pools', label: 'Pools', to: '/pools', Icon: Droplet },
   { key: 'staking', label: 'Stake', to: '/staking', Icon: Layers },
   { key: 'activity', label: 'Activity', to: '/activity', Icon: Activity }
 ]
+
+/** Tabs of the enabled modes only (a disabled mode has no tab). */
+export const buildMobileTabs = (flags: FeatureFlags): TabDef[] =>
+  ALL_TABS.filter(t => isPathEnabled(t.to, flags))
+
+const TABS = buildMobileTabs(FEATURE_FLAGS)
 
 /** Mobile (<760) 5-tab bottom bar + 2-column "More" bottom sheet. */
 const MobileTabBar: React.FC = () => {

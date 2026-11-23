@@ -28,12 +28,8 @@ const AMM_SPLIT = { lp: 0.6, protocol: 0.2, stakers: 0.2 }
 const SPOT_MAKER_FEE = 0.001
 const SPOT_TAKER_FEE = 0.0025
 const SPOT_TAKER_RATIO = 0.7 // simulator assumption: ~70% of volume is taker
-const SPOT_SPLIT = [
-  { label: 'Team', maker: 0.5, taker: 0.4, color: C.primary },
-  { label: 'Stakers', maker: 0.3, taker: 0.3, color: C.primaryText },
-  { label: 'Affiliates', maker: 0.2, taker: 0.2, color: C.success },
-  { label: 'Treasury', maker: 0, taker: 0.1, color: C.warning }
-]
+// The settlement contract credits the whole fee to the treasury; any reward
+// programme is computed separately from fee totals.
 
 // Governance: 10 LUNES per vote.
 const VOTE_COST = 10
@@ -95,17 +91,6 @@ const SplitGrid = styled.div`
   > span:nth-child(n + 2) {
     text-align: right;
     font-weight: 600;
-  }
-`
-
-const SplitHead = styled(SplitGrid)`
-  font-size: 11px;
-  color: ${C.muted};
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  padding-top: 4px;
-  > span:nth-child(n + 2) {
-    font-weight: 400;
   }
 `
 
@@ -225,30 +210,24 @@ const ProtocolStats: React.FC = () => {
   const swapFees = simSwap * 30 * AMM_FEE
   const takerFees = simSpot * 30 * SPOT_TAKER_RATIO * SPOT_TAKER_FEE
   const makerFees = simSpot * 30 * (1 - SPOT_TAKER_RATIO) * SPOT_MAKER_FEE
-  const spotShare = (key: 'Team' | 'Stakers' | 'Affiliates' | 'Treasury') => {
-    const s = SPOT_SPLIT.find(x => x.label === key)!
-    return takerFees * s.taker + makerFees * s.maker
-  }
   const voteFees = simVotes * 30 * VOTE_COST * LUNES_USD
   const listFees = simList * LISTING_BASIC_FEE * LUNES_USD
 
   const team =
     swapFees * AMM_SPLIT.protocol +
-    spotShare('Team') +
     voteFees * 0.4 +
     listFees * LISTING_SPLIT.team
   const stakers =
     swapFees * AMM_SPLIT.stakers +
-    spotShare('Stakers') +
     voteFees * 0.3 +
     listFees * LISTING_SPLIT.staking
-  const affiliates = spotShare('Affiliates')
+  const spotTreasury = takerFees + makerFees
   const total = swapFees + takerFees + makerFees + voteFees + listFees
 
   const results = [
     { label: 'Team monthly revenue', value: team },
     { label: 'Stakers monthly yield', value: stakers },
-    { label: 'Affiliates monthly (spot)', value: affiliates },
+    { label: 'Treasury monthly (spot fees)', value: spotTreasury },
     { label: 'Total ecosystem monthly', value: total, hl: true }
   ]
 
@@ -309,26 +288,23 @@ const ProtocolStats: React.FC = () => {
 
       <Card $pad={16} style={{ gap: 10 }}>
         <Col $gap={2}>
-          <CardTitle>Spot orderbook fee split</CardTitle>
+          <CardTitle>Spot orderbook fee</CardTitle>
           <Muted $size={12}>
             Charged on every matched trade — maker 0.10% · taker 0.25%
           </Muted>
         </Col>
-        <SplitHead>
-          <span>Recipient</span>
-          <span>Maker</span>
-          <span>Taker</span>
-        </SplitHead>
-        {SPOT_SPLIT.map(s => (
-          <SplitRow key={s.label}>
-            <Row $gap={8}>
-              <Dot $c={s.color} />
-              {s.label}
-            </Row>
-            <span>{s.maker * 100}%</span>
-            <span>{s.taker * 100}%</span>
-          </SplitRow>
-        ))}
+        <SplitRow>
+          <Row $gap={8}>
+            <Dot $c={C.warning} />
+            Treasury
+          </Row>
+          <span>100% of the fee</span>
+          <span />
+        </SplitRow>
+        <Muted $size={12}>
+          Rewards and commissions, when enabled, are computed and paid
+          separately; they are not taken from each trade.
+        </Muted>
       </Card>
 
       <Card $pad={16}>

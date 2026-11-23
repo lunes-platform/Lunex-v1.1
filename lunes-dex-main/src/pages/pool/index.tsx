@@ -18,7 +18,11 @@ import TokenIcon from '../../components/TokenIcon'
 import { getTokenLogo } from '../../utils/getTokenLogo'
 import { useTx, TxStep } from '../../context/TxContext'
 import { useSDK } from '../../context/SDKContext'
-import useLiquidity, { LP_DECIMALS } from '../../hooks/useLiquidity'
+import useLiquidity from '../../hooks/useLiquidity'
+import type { FeeState } from '../../hooks/useSwap'
+import { contractService } from '../../services/contractService'
+import { getWalletAccount } from '../../wallet/activeWallet'
+import { LP_TOKEN_DECIMALS as LP_DECIMALS } from '../../config/contracts'
 import {
   usePools,
   LIQUIDITY_TOKENS,
@@ -34,8 +38,14 @@ import { cleanAmount, fmt, fromUnits, usd, usdFull } from './format'
 import { buildPoolTokens, sameRoutedToken } from './tokens'
 import { isLunes } from '../../utils/nativeToken'
 import { maxSpendableNative } from '../../utils/gasReserve'
+import { useVerifiedDecimals } from '../home/modals/chooseToken/tokenDecimals'
+import { feeBlockReason, networkFeeRow } from '../home/networkFee'
+import { routedAddress, usePairStatus } from './pairStatus'
 
 type LiqTab = 'add' | 'remove'
+
+/** Reserve refresh period while a deposit is being prepared. */
+const POOL_REFRESH_MS = 10_000
 
 // ─── Styled ─────────────────────────────────────────────────────
 
@@ -344,8 +354,14 @@ const Pool: React.FC = () => {
   const navigate = useNavigate()
   const [params] = useSearchParams()
   const liquidity = useLiquidity()
-  const { pools, positions, prices, refreshPools, refreshPositions } =
-    usePools()
+  const {
+    pools,
+    positions,
+    prices,
+    pricesByAddress,
+    refreshPools,
+    refreshPositions
+  } = usePools()
 
   const [tab, setTab] = useState<LiqTab>(
     params.get('tab') === 'remove' ? 'remove' : 'add'
@@ -357,9 +373,26 @@ const Pool: React.FC = () => {
   const [removeId, setRemoveId] = useState<string | null>(null)
   const [removePct, setRemovePct] = useState(50)
   const [balTick, setBalTick] = useState(0)
+  const [fee, setFee] = useState<FeeState>({ status: 'idle' })
 
-  const { tokenA, tokenB, amountA, amountB, poolInfo, isNewPool } = liquidity
+  const { tokenA, tokenB, amountA, amountB, poolInfo } = liquidity
   const connected = !!sdk.walletAddress
+
+  // Pool existence comes from a strict factory lookup, not from the liquidity
+  // hook (which reports "new pool" for any failed read). `missing` is the only
+  // state in which the pool may be created.
+  const pairSt = usePairStatus(tokenA, tokenB)
+  const pairSettled = pairSt.state === 'exists' || pairSt.state === 'missing'
+  const poolMissing = pairSt.state === 'missing'
+  const poolLoaded =
+    pairSt.state === 'exists' && poolInfo?.pairAddress === pairSt.pair
+  // existing pair with no reserves yet: the first deposit sets the price
+  const poolEmpty = poolLoaded && liquidity.isNewPool
+  const isNewPool = poolMissing || poolEmpty
+  const poolLive = poolLoaded && !liquidity.isNewPool
+
+  // Configured decimals must match the contracts before any amount is scaled.
+  const decimals = useVerifiedDecimals([tokenA, tokenB])
 
   // Initial pair from the URL (?a=SYM|ADDRESS&b=SYM|ADDRESS), default
   // WLUNES / LUSDT. A token address (e.g. from the listing wizard) that is
@@ -447,6 +480,95 @@ const Pool: React.FC = () => {
     addr ? pools.find(p => p.pairAddress === addr) : undefined
   const currentPool = poolFor(poolInfo?.pairAddress)
 
+  // Network fee of the deposit: simulated by the node, shown before signing.
+  // Only possible once the pair exists and no approval is pending.
+  const pendingApprovals = approvals === null ? null : approvals.length
+  useEffect(() => {
+    const wallet = sdk.walletAddress
+    if (
+      !wallet ||
+      !tokenA ||
+      !tokenB ||
+      amtA <= 0 ||
+      amtB <= 0 ||
+      pairSt.state === 'loading' ||
+      decimals.pending ||
+      !!decimals.blocking
+    ) {
+      setFee({ status: 'idle' })
+      return
+    }
+    if (poolMissing) {
+      setFee({
+        status: 'unavailable',
+        message: 'Estimated once the pool exists.'
+      })
+      return
+    }
+    if (!poolLoaded || pendingApprovals === null) {
+      setFee({ status: 'idle' })
+      return
+    }
+    let alive = true
+    setFee({ status: 'loading' })
+    const t = setTimeout(async () => {
+      const nativeSide = isLunes(tokenA as KnownToken)
+        ? 'A'
+        : isLunes(tokenB as KnownToken)
+          ? 'B'
+          : undefined
+      const r = await contractService.estimateAddLiquidityFee({
+        tokenA: routedAddress(tokenA),
+        tokenB: routedAddress(tokenB),
+        amountA: sdk.parseAmount(amountA, tokenA.decimals),
+        amountB: sdk.parseAmount(amountB, tokenB.decimals),
+        nativeSide,
+        to: wallet,
+        deadline: sdk.calculateDeadline(20),
+        address: wallet
+      })
+      if (!alive) return
+      setFee(
+        r.status === 'ok'
+          ? { status: 'ok', estimate: r.estimate }
+          : { status: 'unavailable', message: r.message }
+      )
+    }, 400)
+    return () => {
+      alive = false
+      clearTimeout(t)
+    }
+    // inputs that change the call
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    sdk.walletAddress,
+    amountA,
+    amountB,
+    tokenA,
+    tokenB,
+    pairSt.state,
+    poolLoaded,
+    poolMissing,
+    pendingApprovals,
+    decimals.pending,
+    decimals.blocking
+  ])
+  const feeBlock = feeBlockReason(fee)
+
+  // Keep the pool reserves (and therefore the paired amount and the minimums
+  // derived from them) current while a deposit is being prepared.
+  const preparing = poolLive && amtA > 0
+  useEffect(() => {
+    if (!preparing) return
+    const t = setInterval(
+      () => void liquidity.refreshPoolInfo(),
+      POOL_REFRESH_MS
+    )
+    return () => clearInterval(t)
+    // refreshPoolInfo is re-created with the selected tokens
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [preparing, tokenA, tokenB])
+
   const pickToken = (t: KnownToken) => {
     // LUNES and WLUNES are the same pool side (LUNES routes via WLUNES).
     if (picker === 'A') {
@@ -461,10 +583,12 @@ const Pool: React.FC = () => {
     setPicker(null)
   }
 
-  const priceOf = (t: { symbol: string } | null) =>
-    t ? prices[isLunes(t as KnownToken) ? 'WLUNES' : t.symbol] : undefined
-  const priceA = priceOf(tokenA)
-  const priceB = priceOf(tokenB)
+  // USD estimates are keyed by the token's ADDRESS (LUNES prices as WLUNES):
+  // a token that calls itself "LUSDT" gets no price.
+  const priceOf = (t: KnownToken | null) =>
+    t ? pricesByAddress[routedAddress(t).toLowerCase()] : undefined
+  const priceA = priceOf(tokenA as KnownToken | null)
+  const priceB = priceOf(tokenB as KnownToken | null)
 
   // ── Add: preview ─────────────────────────────────────────────
   const preview = useMemo(() => {
@@ -474,7 +598,7 @@ const Pool: React.FC = () => {
     let rate: number | null = null
     let share = 0
     let lp = 0
-    if (poolInfo && !isNewPool) {
+    if (poolInfo && poolLive) {
       rate = poolInfo.rate
       const rA = toBig(poolInfo.reserveA)
       const supply = toBig(poolInfo.totalSupply)
@@ -493,16 +617,47 @@ const Pool: React.FC = () => {
     }
     return { rate, share, lp }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tokenA, tokenB, amountA, amountB, poolInfo, isNewPool])
+  }, [tokenA, tokenB, amountA, amountB, poolInfo, poolLive, isNewPool])
 
   // ── Add: CTA ─────────────────────────────────────────────────
   const runAdd = async () => {
     if (!tokenA || !tokenB) return
+    // Re-check at click time: a stale or failed lookup never starts a flow.
+    if (
+      !pairSettled ||
+      pairSt.key !== `${routedAddress(tokenA)}|${routedAddress(tokenB)}`
+    )
+      return
     const need = (await liquidity.getMissingApprovals()) as KnownToken[]
     const a = tokenA.symbol
     const b = tokenB.symbol
     const summary = `${fmt(amtA)} ${a} + ${fmt(amtB)} ${b}`
+    const createStep: TxStep[] = poolMissing
+      ? [
+          {
+            // First step: the factory must hold the pair before anything is
+            // approved or deposited. A failure stops the whole flow.
+            label: 'Create pool',
+            wallet: true,
+            run: async () => {
+              const account = sdk.walletAddress
+                ? getWalletAccount(sdk.walletAddress)
+                : undefined
+              if (!account) throw new Error('Could not find the wallet account')
+              await contractService.createPair(
+                routedAddress(tokenA),
+                routedAddress(tokenB),
+                account
+              )
+              pairSt.refresh()
+              await liquidity.refreshPoolInfo()
+              return true
+            }
+          }
+        ]
+      : []
     const steps: TxStep[] = [
+      ...createStep,
       ...need.map(t => ({
         label: `Approve ${t.symbol} spending`,
         wallet: true,
@@ -522,10 +677,10 @@ const Pool: React.FC = () => {
     ]
     tx.run({
       type: 'liquidity',
-      title: 'Adding liquidity',
+      title: poolMissing ? 'Creating pool' : 'Adding liquidity',
       summary,
-      actTitle: `Add liquidity · ${a}/${b}`,
-      successTitle: 'Liquidity added',
+      actTitle: `${poolMissing ? 'Create pool' : 'Add liquidity'} · ${a}/${b}`,
+      successTitle: poolMissing ? 'Pool created' : 'Liquidity added',
       steps,
       onSuccess: () => {
         setBalTick(x => x + 1)
@@ -538,27 +693,42 @@ const Pool: React.FC = () => {
   if (!connected)
     addCta = { label: 'Connect wallet', ok: true, on: openWalletModal }
   else if (!tokenA || !tokenB) addCta = { label: 'Select a token', ok: false }
+  else if (decimals.blocking)
+    addCta = { label: 'Token decimals not verified', ok: false }
+  else if (decimals.pending) addCta = { label: 'Verifying tokens…', ok: false }
+  else if (pairSt.state === 'error')
+    addCta = {
+      label: 'Pool lookup failed — retry',
+      ok: true,
+      on: pairSt.refresh
+    }
+  else if (!pairSettled) addCta = { label: 'Checking pool…', ok: false }
   else if (amtA <= 0) addCta = { label: 'Enter an amount', ok: false }
   else if (isNewPool && amtB <= 0)
     addCta = { label: 'Enter the paired amount', ok: false }
-  else if (!isNewPool && !poolInfo)
+  else if (!isNewPool && !poolLive)
     addCta = { label: 'Loading pool…', ok: false }
   else if (balA !== null && amtA > balA)
     addCta = { label: `Insufficient ${tokenA.symbol} balance`, ok: false }
   else if (balB !== null && amtB > balB)
     addCta = { label: `Insufficient ${tokenB.symbol} balance`, ok: false }
+  else if (feeBlock)
+    addCta = { label: 'Not enough LUNES for the network fee', ok: false }
   else
     addCta = {
-      label: isNewPool ? 'Create pool & add liquidity' : 'Add liquidity',
+      label: poolMissing ? 'Create pool & add liquidity' : 'Add liquidity',
       ok: true,
       on: runAdd
     }
 
   const sigList = approvals ?? []
-  const sigN = sigList.length + 1
-  const sigNote =
-    `${sigN} wallet signature${sigN > 1 ? 's' : ''}: ` +
-    [...sigList.map(t => 'approve ' + t.symbol), 'deposit'].join(' · ')
+  const sigSteps = [
+    ...(poolMissing ? ['create pool'] : []),
+    ...sigList.map(t => 'approve ' + t.symbol),
+    'deposit'
+  ]
+  const sigN = sigSteps.length
+  const sigNote = `${sigN} wallet signature${sigN > 1 ? 's' : ''}: ${sigSteps.join(' · ')}`
 
   // ── Remove ───────────────────────────────────────────────────
   const myPos = useMemo(
@@ -798,15 +968,32 @@ const Pool: React.FC = () => {
               </Hint>
             </Box>
 
-            {isNewPool && tokenA && tokenB && (
+            {poolMissing && tokenA && tokenB && (
               <Notice $tone="primary">
-                No pool exists for this pair yet. You will be the first provider
+                No pool exists for this pair yet. Your first transaction creates
+                it, then you will be the first provider and your deposit sets
+                the starting price.
+              </Notice>
+            )}
+            {poolEmpty && tokenA && tokenB && (
+              <Notice $tone="primary">
+                This pool has no liquidity yet. You will be the first provider
                 and your deposit sets the starting price.
               </Notice>
             )}
-            {liquidity.error && !isNewPool && !poolInfo && (
+            {pairSt.state === 'error' && tokenA && tokenB && (
+              <Notice $tone="critical">
+                Could not check whether this pool exists. Nothing was sent;
+                retry in a moment.
+              </Notice>
+            )}
+            {decimals.blocking && (
+              <Notice $tone="critical">{decimals.blocking}</Notice>
+            )}
+            {liquidity.error && !poolInfo && pairSt.state !== 'missing' && (
               <Notice $tone="critical">{liquidity.error}</Notice>
             )}
+            {feeBlock && <Notice $tone="critical">{feeBlock}</Notice>}
 
             <Preview>
               <b>Position preview</b>
@@ -836,16 +1023,33 @@ const Pool: React.FC = () => {
                 <span>Pool APR</span>
                 <span
                   style={{
-                    color: currentPool && !isNewPool ? C.success : '#fff'
+                    color:
+                      currentPool && currentPool.apr !== null && !isNewPool
+                        ? C.success
+                        : '#fff'
                   }}
+                  title={
+                    !isNewPool && (!currentPool || currentPool.apr === null)
+                      ? 'APR needs a reliable 24h volume source, which does not exist yet.'
+                      : undefined
+                  }
                 >
                   {isNewPool
                     ? 'New pool'
-                    : currentPool
+                    : currentPool && currentPool.apr !== null
                       ? currentPool.apr.toFixed(1) + '%'
                       : '—'}
                 </span>
               </PRow>
+              {(() => {
+                const row = networkFeeRow(fee)
+                return (
+                  <PRow>
+                    <span>{row.label}</span>
+                    <span title={row.tip}>{row.value}</span>
+                  </PRow>
+                )
+              })()}
             </Preview>
 
             {connected && amtA > 0 && approvals !== null && (
@@ -898,7 +1102,7 @@ const Pool: React.FC = () => {
                         </small>
                       </div>
                       <span>
-                        {pool.liquidity > 0 ? usd(pos.valueUsd) : '—'}
+                        {pos.valueUsd === null ? '—' : usd(pos.valueUsd)}
                       </span>
                     </PosBtn>
                   ))}

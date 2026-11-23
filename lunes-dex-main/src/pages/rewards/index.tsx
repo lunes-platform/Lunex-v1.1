@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import styled from 'styled-components'
 import { useSDK } from '../../context/SDKContext'
-import { useTx } from '../../context/TxContext'
+import { useTx, type TxConfig } from '../../context/TxContext'
 import { AnimatedNumber } from '../../components/ui/AnimatedNumber'
 import {
   Badge,
@@ -29,23 +29,30 @@ import rewardsApi, {
 } from '../../services/rewardsService'
 import { requestWalletConnect } from 'pages/header/modals/wallets'
 import { useReadSession } from '../../hooks/useReadSession'
+import { FEATURE_FLAGS } from '../../config/featureFlags'
+import { buildStakingClaimConfig } from '../staking/claimFlow'
+import { LUNES_DECIMALS, quantityMultiplierBps } from '../../utils/staking'
 
-// ─── Tiers ───────────────────────────────────────────────────────
-// Display mirror of the tier ladder (thresholds in staked LUNES). The
-// multiplier itself is applied by the staking / rewards contracts.
+// ─── Stake-size bonus ────────────────────────────────────────────
+// Display mirror of the staking contract's stake-size multiplier on the
+// staking reward rate (utils/staking quantityMultiplierBps: x1.0 / x1.1 /
+// x1.2 / x1.3 from 10K / 50K / 200K LUNES). It applies to staking rewards
+// only: trading rewards are credited separately and are not multiplied.
 
-type TierName = 'Bronze' | 'Silver' | 'Gold' | 'Platinum'
+const stepMult = (minLunes: number) =>
+  quantityMultiplierBps(BigInt(minLunes) * 10n ** BigInt(LUNES_DECIMALS)) /
+  10_000
 
 const TIERS: {
-  name: TierName
+  name: string
   min: number
   max: number | null
   mult: number
 }[] = [
-  { name: 'Bronze', min: 0, max: 10_000, mult: 1 },
-  { name: 'Silver', min: 10_000, max: 50_000, mult: 1.5 },
-  { name: 'Gold', min: 50_000, max: 200_000, mult: 2 },
-  { name: 'Platinum', min: 200_000, max: null, mult: 3 }
+  { name: 'Base', min: 0, max: 10_000, mult: stepMult(0) },
+  { name: '10K+', min: 10_000, max: 50_000, mult: stepMult(10_000) },
+  { name: '50K+', min: 50_000, max: 200_000, mult: stepMult(50_000) },
+  { name: '200K+', min: 200_000, max: null, mult: stepMult(200_000) }
 ]
 
 const DECIMALS = 8
@@ -268,7 +275,10 @@ export const Rewards: React.FC = () => {
     setLoading(true)
     try {
       const [stakingRes, tradingRes] = await Promise.allSettled([
-        s.getStakingUserInfo(s.walletAddress),
+        // A disabled STAKING mode makes no staking read.
+        FEATURE_FLAGS.STAKING
+          ? s.getStakingUserInfo(s.walletAddress)
+          : Promise.resolve(null),
         rewardsApi.getPendingRewards(s.walletAddress)
       ])
       const staking =
@@ -330,45 +340,40 @@ export const Rewards: React.FC = () => {
       )
     : 100
   const tierNext = !connected
-    ? 'Connect a wallet to see your tier.'
+    ? 'Connect a wallet to see your stake-size step.'
     : next
-      ? `${fmt(next.min - staked)} more LUNES staked to reach ${next.name} (${next.mult}×).`
-      : 'Maximum tier reached.'
+      ? `${fmt(next.min - staked)} more LUNES staked to reach ×${next.mult} on the staking reward rate.`
+      : 'Largest stake-size step reached.'
 
   // ─── Claims ───
   const claimStaking = () => {
-    if (!data || data.stakingPending <= 0) return
-    const amount = fmt(data.stakingPending)
-    tx.run({
-      type: 'staking',
-      title: 'Claiming rewards',
-      summary: `${amount} LUNES`,
-      actTitle: `Claim ${amount} LUNES (staking rewards)`,
-      successTitle: 'Rewards claimed',
-      errorText: 'The staking reward claim did not complete.',
-      steps: [
-        {
-          label: 'Sign claim in your wallet',
-          wallet: true,
-          run: () => sdkRef.current.claimStakingRewards()
-        },
-        { label: 'Waiting for block confirmation' }
-      ],
-      onSuccess: () => {
-        loadRewards()
-      }
-    })
+    const address = sdkRef.current.walletAddress
+    if (!data || data.stakingPending <= 0 || !address) return
+    tx.run(
+      buildStakingClaimConfig({
+        address,
+        getInfo: a => sdkRef.current.getStakingUserInfo(a),
+        claim: () => sdkRef.current.claimStakingRewards(),
+        fallbackPending: data.stakingPendingRaw,
+        toNum: rawToNumber,
+        fmt,
+        onSuccess: () => {
+          loadRewards()
+        }
+      })
+    )
   }
 
   const claimTrading = () => {
     if (!data || data.tradingPending <= 0) return
-    const amount = fmt(data.tradingPending)
-    tx.run({
+    // The amount paid is what the backend reports for the claim; it is filled
+    // in once the claim is done (never the pending figure shown before).
+    const cfg: TxConfig = {
       type: 'staking',
       title: 'Claiming rewards',
-      summary: `${amount} LUNES`,
-      actTitle: `Claim ${amount} LUNES (trading rewards)`,
-      successTitle: 'Rewards claimed',
+      summary: 'Claim pending trading rewards.',
+      actTitle: 'Claim trading rewards',
+      successTitle: 'Rewards marked as claimed',
       steps: [
         {
           label: 'Sign claim in your wallet',
@@ -383,6 +388,12 @@ export const Rewards: React.FC = () => {
             if (!res.claimed) {
               throw new Error(res.message || 'No trading rewards to claim')
             }
+            const paid = Number(res.totalAmount)
+            cfg.summary =
+              Number.isFinite(paid) && paid > 0
+                ? `Marked ${fmt(paid, 4)} LUNES as claimed. The payout is processed separately and may not have arrived yet.`
+                : 'Trading rewards marked as claimed. The payout is processed separately.'
+            cfg.actTitle = `Trading rewards: ${cfg.summary}`
             return true
           }
         },
@@ -391,17 +402,23 @@ export const Rewards: React.FC = () => {
       onSuccess: () => {
         loadRewards()
       }
-    })
+    }
+    tx.run(cfg)
   }
 
   const claimCards = [
-    {
-      key: 'staking',
-      label: 'Staking rewards',
-      value: data?.stakingPending ?? 0,
-      sub: `Includes your ${tier.mult}× tier boost`,
-      onClaim: claimStaking
-    },
+    ...(FEATURE_FLAGS.STAKING
+      ? [
+          {
+            key: 'staking',
+            label: 'Staking rewards',
+            value: data?.stakingPending ?? 0,
+            sub: 'Paid from the funded rewards pool; any part it cannot cover stays owed',
+            onClaim: claimStaking,
+            needsSession: false
+          }
+        ]
+      : []),
     {
       key: 'trading',
       label: 'Trading rewards',
@@ -509,64 +526,69 @@ export const Rewards: React.FC = () => {
       <div>
         <H1>Rewards</H1>
         <Sub>
-          Your staked LUNES sets your tier, and your tier multiplies the rewards
-          you earn from staking and trading.
+          {FEATURE_FLAGS.STAKING
+            ? 'Your staked LUNES sets a stake-size bonus on the staking reward rate. Trading rewards are credited separately and are not multiplied by it.'
+            : 'Trading rewards are credited from your spot volume and leader performance.'}
         </Sub>
       </div>
 
       <Split>
-        <TierCard>
-          <Row $justify="space-between" $align="flex-start" $gap={12}>
-            <Col $gap={4}>
-              <Muted $size={12}>Your tier</Muted>
-              {loading ? (
-                <SkeletonLine $w="160px" $h={28} />
-              ) : (
-                <TierTitle>
-                  {tier.name} · {tier.mult}×
-                </TierTitle>
-              )}
-            </Col>
-            <Col
-              $gap={2}
-              style={{ alignItems: 'flex-end', textAlign: 'right' }}
-            >
-              <Muted $size={12}>Staked</Muted>
-              <span style={{ fontWeight: 600, fontSize: 14 }} className="num">
-                {connected ? (
-                  <AnimatedNumber
-                    value={staked}
-                    format={v => `${fmt(v)} LUNES`}
-                  />
+        {FEATURE_FLAGS.STAKING && (
+          <TierCard>
+            <Row $justify="space-between" $align="flex-start" $gap={12}>
+              <Col $gap={4}>
+                <Muted $size={12}>Your stake-size bonus</Muted>
+                {loading ? (
+                  <SkeletonLine $w="160px" $h={28} />
                 ) : (
-                  '—'
+                  <TierTitle>
+                    ×{tier.mult} · {tier.name}
+                  </TierTitle>
                 )}
-              </span>
-            </Col>
-          </Row>
-          <Progress
-            role="progressbar"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={Math.round(tierPct)}
-            aria-label="Progress to next tier"
-          >
-            <div style={{ width: `${connected ? tierPct : 0}%` }} />
-          </Progress>
-          <span style={{ fontSize: 13, color: C.secondary }}>{tierNext}</span>
-          <TierGrid>
-            {TIERS.map((t, i) => (
-              <TierCell key={t.name} $active={connected && i === tierIdx}>
-                <b>{t.name}</b>
-                <span>{t.mult}×</span>
-                <small>
-                  {t.max ? `${fmtK(t.min)}–${fmtK(t.max)}` : `${fmtK(t.min)}+`}{' '}
-                  LUNES
-                </small>
-              </TierCell>
-            ))}
-          </TierGrid>
-        </TierCard>
+              </Col>
+              <Col
+                $gap={2}
+                style={{ alignItems: 'flex-end', textAlign: 'right' }}
+              >
+                <Muted $size={12}>Staked</Muted>
+                <span style={{ fontWeight: 600, fontSize: 14 }} className="num">
+                  {connected ? (
+                    <AnimatedNumber
+                      value={staked}
+                      format={v => `${fmt(v)} LUNES`}
+                    />
+                  ) : (
+                    '—'
+                  )}
+                </span>
+              </Col>
+            </Row>
+            <Progress
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(tierPct)}
+              aria-label="Progress to next tier"
+            >
+              <div style={{ width: `${connected ? tierPct : 0}%` }} />
+            </Progress>
+            <span style={{ fontSize: 13, color: C.secondary }}>{tierNext}</span>
+            <TierGrid>
+              {TIERS.map((t, i) => (
+                <TierCell key={t.name} $active={connected && i === tierIdx}>
+                  <b>{t.name}</b>
+                  <span>×{t.mult}</span>
+                  <small>
+                    {t.max
+                      ? `${fmtK(t.min)}–${fmtK(t.max)}`
+                      : `${fmtK(t.min)}+`}{' '}
+                    LUNES
+                  </small>
+                </TierCell>
+              ))}
+            </TierGrid>
+          </TierCard>
+        )}
 
         <ClaimCol>
           {claimCards.map(c => {

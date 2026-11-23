@@ -65,7 +65,7 @@ function install(opts: { dryOutput?: unknown; statuses?: unknown[] } = {}) {
   const dry = () =>
     vi.fn().mockResolvedValue({
       result: { isOk: true, isErr: false },
-      gasRequired: { refTime: 1 },
+      gasRequired: { refTime: 1, proofSize: 1 },
       output: { toJSON: () => opts.dryOutput ?? { ok: { ok: null } } }
     })
   const methods = [
@@ -76,12 +76,25 @@ function install(opts: { dryOutput?: unknown; statuses?: unknown[] } = {}) {
     'approve'
   ]
   const query = Object.fromEntries(methods.map(m => [m, dry()]))
-  const tx = Object.fromEntries(methods.map(m => [m, vi.fn(() => ({ signAndSend }))]))
+  // paymentInfo: network fee estimate read before signing (txPipeline)
+  const paymentInfo = vi.fn().mockResolvedValue({ partialFee: 1n })
+  const tx = Object.fromEntries(
+    methods.map(m => [m, vi.fn(() => ({ signAndSend, paymentInfo }))])
+  )
   const ctor = vi.fn((_api: unknown, _abi: unknown, _addr: string) => ({
     query,
     tx
   }))
-  service.api = { registry: { createType: vi.fn(() => ({})) } }
+  service.api = {
+    registry: { createType: vi.fn(() => ({})) },
+    // free balance + existential deposit for the fee preflight (txPipeline)
+    query: {
+      system: {
+        account: vi.fn().mockResolvedValue({ data: { free: 10n ** 18n } })
+      }
+    },
+    consts: { balances: { existentialDeposit: 1n } }
+  }
   service.isConnected = true
   service.ContractPromiseCtor = ctor
   return { ctor, query, tx, signAndSend }

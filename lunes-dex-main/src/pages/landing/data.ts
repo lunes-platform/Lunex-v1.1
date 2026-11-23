@@ -6,7 +6,17 @@
  * (spot-api tickers + on-chain pool reserves via usePools) and render "—"
  * when a source is unavailable. Only protocol constants enforced by the
  * contracts (the 0.5% swap fee and its split) are static.
+ *
+ * Cards that advertise a mode (staking, agents, copy trading) carry that
+ * mode so they disappear when the operator switches the mode off
+ * (REACT_APP_ENABLE_<MODE>=false).
  */
+import {
+  FEATURE_FLAGS,
+  type FeatureFlags,
+  type FeatureMode
+} from '../../config/featureFlags'
+import { isPathEnabled } from '../../routers/routeModes'
 
 export type Token = {
   sym: string
@@ -186,7 +196,7 @@ export const STEPS = [
   {
     kicker: 'Earn',
     title: 'Stake and orbit back',
-    body: 'Stake LP tokens to earn WLUNES every block, boosted up to 3× by your trading tier. Rewards flow straight back to your wallet.'
+    body: 'Stake LUNES for the lock you choose. Rewards accrue in LUNES and are paid from the funded rewards pool, never from your principal.'
   }
 ]
 
@@ -229,7 +239,18 @@ const ICON = {
   ]
 }
 
-export const BENEFITS = [
+type Benefit = {
+  paths: string[]
+  title: string
+  big: string
+  bigSub: string
+  body: string
+  color: string
+  glow: string
+  mode?: FeatureMode
+}
+
+export const BENEFITS: Benefit[] = [
   {
     paths: ICON.shield,
     title: 'Non-custodial',
@@ -259,12 +280,13 @@ export const BENEFITS = [
   },
   {
     paths: ICON.layers,
-    title: 'Boosted staking',
-    big: '3×',
-    bigSub: 'max boost',
-    body: 'Stake LP to earn WLUNES every block. Trading volume lifts your tier from Bronze 1× to Platinum 3×.',
+    title: 'Native staking',
+    big: '7–365',
+    bigSub: 'day locks',
+    body: 'Lock LUNES for the term you choose. Rewards are paid from a funded rewards pool, never from your principal.',
     color: '#57E290',
-    glow: 'rgba(38,208,124,0.3)'
+    glow: 'rgba(38,208,124,0.3)',
+    mode: 'STAKING'
   },
   {
     paths: ICON.bot,
@@ -273,18 +295,23 @@ export const BENEFITS = [
     bigSub: 'execution',
     body: 'Connect a bot through the MCP SDK. Keys trade only within the limits you sign and can never withdraw.',
     color: '#CAAFFF',
-    glow: 'rgba(108,56,255,0.4)'
+    glow: 'rgba(108,56,255,0.4)',
+    mode: 'AGENTS'
   },
   {
     paths: ICON.users,
     title: 'Copy proven traders',
-    big: '5',
-    bigSub: 'referral levels',
-    body: 'Mirror top traders and AI strategies on-chain, and earn up to 4% on trades from people you refer.',
+    big: 'On-chain',
+    bigSub: 'copy vaults',
+    body: 'Follow the traders you choose and mirror their positions through on-chain copy vaults.',
     color: '#CAAFFF',
-    glow: 'rgba(108,56,255,0.35)'
+    glow: 'rgba(108,56,255,0.35)',
+    mode: 'COPYTRADE'
   }
 ]
+
+export const visibleBenefits = (flags: FeatureFlags = FEATURE_FLAGS) =>
+  BENEFITS.filter(b => !b.mode || flags[b.mode])
 
 export const MODES = [
   {
@@ -338,3 +365,19 @@ export const MODES = [
     to: '/social'
   }
 ]
+
+/** Mode cards whose destination is enabled. */
+export const visibleModes = (flags: FeatureFlags = FEATURE_FLAGS) =>
+  MODES.filter(m => isPathEnabled(m.to, flags))
+
+const ALL_FOOTER_LINKS = [
+  { to: '/swap', label: 'App' },
+  { to: '/docs', label: 'Docs' },
+  { to: '/pools', label: 'Pools' },
+  { to: '/staking', label: 'Staking' },
+  { to: '/governance', label: 'Governance' },
+  { to: '/protocol-stats', label: 'Revenue' }
+]
+
+export const footerLinks = (flags: FeatureFlags = FEATURE_FLAGS) =>
+  ALL_FOOTER_LINKS.filter(l => isPathEnabled(l.to, flags))

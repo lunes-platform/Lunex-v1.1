@@ -3,7 +3,9 @@
  * (Lunex/contracts/staking/lib.rs): payable `stake(duration_ms)`, one
  * position per wallet, `unstake()` withdraws everything (5% penalty before
  * the lock ends), `claim_rewards()` pays accrued rewards in LUNES.
- * Durations, tiers and APR mirror the contract constants (utils/staking).
+ * Durations and tiers mirror the contract constants (utils/staking). No rate
+ * is promised: staking rewards are paid only from the funded rewards pool, so
+ * the screen shows the pool and what a claim really paid.
  */
 import React, { useCallback, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
@@ -12,6 +14,7 @@ import { AlertTriangle, ArrowRight, Clock } from 'lucide-react'
 import { useSDK } from '../../context/SDKContext'
 import { useTx } from '../../context/TxContext'
 import { CONTRACTS } from '../../config/contracts'
+import { FEATURE_FLAGS } from '../../config/featureFlags'
 import {
   Button,
   C,
@@ -36,10 +39,10 @@ import {
   LUNES_DECIMALS,
   MIN_STAKE_PLANCK,
   STAKE_DURATION_OPTIONS,
-  TIER_APR_BPS,
-  estimateAprBps,
   tierForDurationMs
 } from '../../utils/staking'
+import { atLeastPayable } from './claimOutcome'
+import { buildStakingClaimConfig } from './claimFlow'
 import type { StakePositionView } from '../../utils/staking'
 import { maxSpendableNative } from '../../utils/gasReserve'
 
@@ -79,7 +82,6 @@ const toBig = (v?: string | null) => {
 }
 
 const MIN_STAKE_LUNES = Number(MIN_STAKE_PLANCK) / 10 ** LUNES_DECIMALS
-const APR_RANGE = `${TIER_APR_BPS.Bronze / 100}–${TIER_APR_BPS.Platinum / 100}%`
 
 const Staking: React.FC = () => {
   const sdk = useSDK()
@@ -132,11 +134,9 @@ const Staking: React.FC = () => {
     ? (staked * EARLY_UNSTAKE_PENALTY_BPS) / 10_000
     : 0
 
-  // APR shown: the position's when staked, otherwise the selected preset
-  // with the quantity multiplier of the typed amount.
-  const aprBps = hasPosition
-    ? Number(info?.apr || 0) * 100
-    : estimateAprBps(option.tier, amountRaw)
+  // Lower bound of what unstake / claim pays now: staking rewards are capped
+  // by the funded pool.
+  const payableRewards = atLeastPayable(rewards, pool)
   const lockDays = hasPosition ? info?.lockPeriod || 0 : option.days
 
   const switchTab = (t: StakeTab) => {
@@ -207,29 +207,19 @@ const Staking: React.FC = () => {
   }
 
   const runClaim = () => {
-    if (rewards <= 0) return
-    const label = fmt(rewards)
-    tx.run({
-      type: 'staking',
-      title: 'Claiming rewards',
-      summary: `${label} LUNES`,
-      actTitle: `Claim ${label} LUNES`,
-      successTitle: 'Rewards claimed',
-      errorText: 'The claim did not complete.',
-      steps: [
-        {
-          label: 'Sign claim in your wallet',
-          wallet: true,
-          run: ({ advance }) =>
-            sdk.claimStakingRewards().then(ok => {
-              if (ok) advance()
-              return ok
-            })
-        },
-        { label: 'Waiting for finalization' }
-      ],
-      onSuccess: () => refresh()
-    })
+    const address = sdk.walletAddress
+    if (rewards <= 0 || !address) return
+    tx.run(
+      buildStakingClaimConfig({
+        address,
+        getInfo: sdk.getStakingUserInfo,
+        claim: sdk.claimStakingRewards,
+        fallbackPending: info?.pendingRewards,
+        toNum,
+        fmt,
+        onSuccess: () => refresh()
+      })
+    )
   }
 
   let cta: { label: string; onClick?: () => void; ok: boolean }
@@ -273,8 +263,10 @@ const Staking: React.FC = () => {
       <div>
         <H1>Staking</H1>
         <Sub>
-          Stake LUNES for 7–365 days, earn {APR_RANGE} APR in LUNES and get
-          voting power for governance.
+          Stake LUNES for 7–365 days. Rewards are paid in LUNES from the funded
+          rewards pool; no rate is guaranteed.
+          {FEATURE_FLAGS.GOVERNANCE &&
+            ' An active stake lets you vote in governance (one vote per proposal).'}
         </Sub>
       </div>
 
@@ -293,9 +285,13 @@ const Staking: React.FC = () => {
           </strong>
         </Stat>
         <Stat $accent>
-          <span>{hasPosition ? 'Your APR' : 'APR'}</span>
+          <span>Rewards pool</span>
           <strong>
-            <AnimatedNumber text={`${fmt(aprBps / 100, 2)}%`} />
+            {pool !== null ? (
+              <AnimatedNumber text={`${fmt(pool, 2)} LUNES`} />
+            ) : (
+              '—'
+            )}
           </strong>
         </Stat>
         <Stat>
@@ -316,7 +312,7 @@ const Staking: React.FC = () => {
               </Rewards>
               <SmallLabel>
                 {poolShort
-                  ? `Claimable now ≈ ${fmt(pool ?? 0)} LUNES (rewards pool). The rest stays owed until the pool is refilled.`
+                  ? `A claim pays staking rewards only up to what the rewards pool holds (${fmt(pool ?? 0)} LUNES now). The rest stays owed until the pool is refilled.`
                   : 'Accrues continuously · claim any time'}
               </SmallLabel>
             </div>
@@ -433,17 +429,16 @@ const Staking: React.FC = () => {
                     onClick={() => setDurationIdx(i)}
                   >
                     <strong>{o.days}d</strong>
-                    <span>
-                      {o.tier} · {o.aprBps / 100}%
-                    </span>
+                    <span>{o.tier}</span>
                   </DurationBtn>
                 ))}
               </Durations>
               <SmallLabel>
                 Unstaking before the lock ends costs{' '}
-                {EARLY_UNSTAKE_PENALTY_BPS / 100}% of the principal. Larger
-                stakes earn more (×1.1 from 10k, ×1.2 from 50k, ×1.3 from 200k
-                LUNES).
+                {EARLY_UNSTAKE_PENALTY_BPS / 100}% of the principal. The
+                contract's reward rate is higher for larger stakes (×1.1 from
+                10k, ×1.2 from 50k, ×1.3 from 200k LUNES); rewards are still
+                paid only from the funded pool.
               </SmallLabel>
             </>
           ) : (
@@ -466,8 +461,10 @@ const Staking: React.FC = () => {
               )}
               <Divider />
               <KV>
-                <span>You receive (est.)</span>
-                <span>{fmt(Math.max(0, staked + rewards - penalty))} LUNES</span>
+                <span>You receive (at least)</span>
+                <span>
+                  {fmt(Math.max(0, staked + payableRewards - penalty))} LUNES
+                </span>
               </KV>
               {locked && position && (
                 <Notice $tone="warning" role="alert">
@@ -503,23 +500,28 @@ const Staking: React.FC = () => {
             <StepNum>1</StepNum>
             <span>
               Stake at least {fmt(MIN_STAKE_LUNES)} LUNES and pick a lock:
-              7d Bronze 8%, 31d Silver 10%, 91d Gold 12%, 181d+ Platinum 15%.
+              7d Bronze, 31d Silver, 91d Gold, 181d+ Platinum. The tier is set
+              by the lock length.
             </span>
           </StepBox>
           <StepBox>
             <StepNum>2</StepNum>
             <span>
-              Rewards accrue in LUNES. Claim any time; unstake after the lock
-              to avoid the 5% penalty.
+              Rewards accrue in LUNES and are paid only from the funded rewards
+              pool, never from principal. Claim any time; unstake after the
+              lock to avoid the 5% penalty.
             </span>
           </StepBox>
-          <StepLink type="button" onClick={() => navigate('/governance')}>
-            <StepNum>3</StepNum>
-            <span>
-              Your stake is your voting power in governance{' '}
-              <ArrowRight size={13} color={C.primaryText} />
-            </span>
-          </StepLink>
+          {FEATURE_FLAGS.GOVERNANCE && (
+            <StepLink type="button" onClick={() => navigate('/governance')}>
+              <StepNum>3</StepNum>
+              <span>
+                An active stake lets you vote in governance: one vote per
+                proposal, whatever the amount{' '}
+                <ArrowRight size={13} color={C.primaryText} />
+              </span>
+            </StepLink>
+          )}
         </Steps>
       </How>
     </Page>

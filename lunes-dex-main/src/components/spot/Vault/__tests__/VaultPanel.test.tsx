@@ -181,14 +181,15 @@ describe('VaultPanel deposit', () => {
       b => b.textContent === 'Max'
     )
     await click(max)
+    // 10 LUNES wallet − shared reserve (utils/gasReserve: ED 0.01 + fee 1)
     expect((container.querySelector('input') as HTMLInputElement).value).toBe(
-      '9.9'
+      '8.99'
     )
     await click(cta())
     const cfg = lastRun()
     expect(cfg.steps).toHaveLength(1)
     await cfg.steps[0].run?.({ advance: () => undefined })
-    expect(mocks.svc.spotVaultDepositNative).toHaveBeenCalledWith('bob', '990000000')
+    expect(mocks.svc.spotVaultDepositNative).toHaveBeenCalledWith('bob', '899000000')
     expect(mocks.svc.spotVaultApprove).not.toHaveBeenCalled()
   })
 

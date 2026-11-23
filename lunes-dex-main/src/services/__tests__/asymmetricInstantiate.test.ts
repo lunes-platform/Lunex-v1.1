@@ -9,12 +9,17 @@ let statusCallback: ((r: any) => void) | null = null
 vi.mock('@polkadot/api-contract', () => ({
   ContractPromise: vi.fn(),
   CodePromise: class {
+    // wasm + constructor encoder used by the constructor simulation
+    code = new Uint8Array([0, 97, 115, 109])
+    abi = { findConstructor: () => ({ toU8a: () => new Uint8Array([0]) }) }
     tx = {
       new: () => ({
         signAndSend: (_addr: string, _opts: unknown, cb: (r: any) => void) => {
           statusCallback = cb
           return Promise.resolve(() => undefined)
-        }
+        },
+        // network fee estimate read before signing (txPipeline)
+        paymentInfo: async () => ({ partialFee: 1n })
       })
     }
   }
@@ -36,7 +41,24 @@ const instantiatedEvents = [
 describe('asymmetricContractService.instantiate', () => {
   it('resolves the new address only once the block is finalized', async () => {
     asymmetricContractService.setApi({
-      registry: { createType: () => ({}) }
+      registry: { createType: () => ({}) },
+      // constructor simulation + fee preflight (txPipeline)
+      call: {
+        contractsApi: {
+          instantiate: async () => ({
+            gasRequired: { refTime: 1, proofSize: 1 },
+            result: {
+              isOk: true,
+              isErr: false,
+              asOk: { result: { flags: { isRevert: false } } }
+            }
+          })
+        }
+      },
+      query: {
+        system: { account: async () => ({ data: { free: 10n ** 18n } }) }
+      },
+      consts: { balances: { existentialDeposit: 1n } }
     } as any)
     const p = asymmetricContractService.instantiate(
       { source: { wasm: '0x00' } },
@@ -52,7 +74,8 @@ describe('asymmetricContractService.instantiate', () => {
     )
     let settled = false
     p.then(() => (settled = true))
-    await Promise.resolve()
+    // the constructor is simulated before the wallet is asked to sign
+    await vi.waitFor(() => expect(statusCallback).not.toBeNull())
 
     // In-block only: a reorg could still drop the instantiation, and the
     // caller funds this address right after — must not resolve yet.

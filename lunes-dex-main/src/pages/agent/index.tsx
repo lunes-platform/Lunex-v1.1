@@ -6,7 +6,7 @@
  * - `strategyService.listStrategies`       → the agent's strategies
  * - `GET /api/v1/execution/daily-summary`  → 24h stats
  * - `GET /api/v1/execution/history`        → terminal execution log
- * - `PATCH /api/v1/strategies/:id`         → pause / resume
+ * - `PATCH /api/v1/strategies/:id`         → strategy status (paused / active)
  * Strategy registration goes through the shared CreateStrategyModal.
  */
 import React, { useCallback, useEffect, useMemo, useState } from 'react'
@@ -45,9 +45,10 @@ import {
   errMsg,
   fmtCount,
   fmtPct,
-  fmtUsd,
   roiColor
 } from '../strategies/shared'
+import { FEATURE_FLAGS } from '../../config/featureFlags'
+import { successRateText, successRateTone, volumeUnitsText } from './stats'
 import { requestWalletConnect } from 'pages/header/modals/wallets'
 
 const API = process.env.REACT_APP_SPOT_API_URL || 'http://localhost:4000'
@@ -96,6 +97,13 @@ const LOG_COLOR: Record<string, string> = {
   REJECTED: C.criticalText,
   FAILED: C.criticalText,
   PENDING: C.warning
+}
+
+const TONE_COLOR: Record<string, string | undefined> = {
+  good: C.success,
+  warn: C.warning,
+  bad: C.criticalText,
+  none: undefined
 }
 
 const keyHeaders = (key: string) => ({ 'X-API-Key': key })
@@ -579,8 +587,10 @@ const AgentDashboard: React.FC = () => {
         } else {
           toast(
             running ? 'info' : 'success',
-            running ? 'Agent paused' : 'Agent resumed',
-            agentName
+            running ? 'Strategies paused' : 'Strategies resumed',
+            running
+              ? `${agentName}: this does not stop the agent. Its API key can still place orders; revoke the key to cut it off.`
+              : agentName
           )
         }
       }
@@ -604,23 +614,33 @@ const AgentDashboard: React.FC = () => {
   const chip = !strategies.length
     ? { label: 'No strategies', color: C.secondary, bg: C.field }
     : running
-      ? { label: 'Running', color: C.successText, bg: 'rgba(38,208,124,0.14)' }
-      : { label: 'Paused', color: C.warning, bg: 'rgba(254,146,63,0.14)' }
+      ? {
+          label: 'Strategies active',
+          color: C.successText,
+          bg: 'rgba(38,208,124,0.14)'
+        }
+      : {
+          label: 'Strategies paused',
+          color: C.warning,
+          bg: 'rgba(254,146,63,0.14)'
+        }
 
   const stats = summary
     ? [
         { label: 'Executed 24h', text: fmtCount(summary.executed) },
         {
           label: 'Success rate',
-          text: `${(summary.successRate * 100).toFixed(0)}%`,
+          text: successRateText(summary.successRate, summary.totalAttempts),
           color:
-            summary.successRate >= 0.9
-              ? C.success
-              : summary.successRate >= 0.7
-                ? C.warning
-                : C.criticalText
+            TONE_COLOR[
+              successRateTone(summary.successRate, summary.totalAttempts) ??
+                'none'
+            ]
         },
-        { label: 'Volume 24h', text: fmtUsd(Number(summary.totalVolume)) }
+        {
+          label: 'Volume 24h (base units)',
+          text: volumeUnitsText(summary.totalVolume)
+        }
       ]
     : agent
       ? [
@@ -630,7 +650,7 @@ const AgentDashboard: React.FC = () => {
             text: agent.roi === null ? '—' : fmtPct(agent.roi),
             color: agent.roi === null ? undefined : roiColor(agent.roi)
           },
-          { label: 'Volume', text: fmtUsd(Number(agent.totalVolume)) }
+          { label: 'Volume (units)', text: volumeUnitsText(agent.totalVolume) }
         ]
       : []
 
@@ -647,7 +667,8 @@ const AgentDashboard: React.FC = () => {
         <H1>AI agents</H1>
         <Lead>
           Connect a trading bot through the Lunex MCP SDK, set its limits, and
-          let it execute on your behalf. You can pause it at any time.
+          let it execute on your behalf. Pausing strategies below changes their
+          status only: to cut an agent off, revoke its API key.
         </Lead>
       </Col>
 
@@ -757,9 +778,9 @@ const AgentDashboard: React.FC = () => {
                   {anyToggling ? (
                     <Spinner $size={14} />
                   ) : running ? (
-                    'Pause agent'
+                    'Pause strategies'
                   ) : (
-                    'Resume agent'
+                    'Resume strategies'
                   )}
                 </Button>
                 <Button
@@ -770,13 +791,22 @@ const AgentDashboard: React.FC = () => {
                       'info',
                       'Limits follow your staking tier',
                       'Stake more LUNES to raise your agent’s trading limits.',
-                      { action: { label: 'Open staking', route: '/staking' } }
+                      FEATURE_FLAGS.STAKING
+                        ? {
+                            action: { label: 'Open staking', route: '/staking' }
+                          }
+                        : undefined
                     )
                   }
                 >
                   Edit limits
                 </Button>
               </Row>
+              <span style={{ fontSize: 12, color: C.muted }}>
+                Pausing sets the status of your strategies. It does not stop an
+                agent that sends orders with its API key; revoke the key to cut
+                it off.
+              </span>
             </StatusCard>
 
             <Terminal>

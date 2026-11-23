@@ -2,9 +2,9 @@
  * AsymmetricContractService
  *
  * Provides typed methods for interacting with the deployed AsymmetricPair ink! 4.x contract.
- * Follows the same pattern as contractService.ts:
- *   1. Dry-run query to get gasRequired
- *   2. .tx.method().signAndSend() with the user's InjectedAccountWithMeta
+ * Every write (including the constructor) goes through the shared pipeline
+ * (services/txPipeline): dry-run → fail closed on errors → gasRequired +
+ * margin → network fee check → sign → resolve on finality.
  *
  * ABI selectors are defined in AsymmetricPair.json.
  * Method naming: ink! snake_case → @polkadot/api-contract camelCase automatically.
@@ -13,17 +13,15 @@
 import { ApiPromise } from '@polkadot/api'
 import { CodePromise, ContractPromise } from '@polkadot/api-contract'
 import type { InjectedAccountWithMeta } from '@polkadot/extension-inject/types'
-import { getSignerFor } from '../wallet/activeWallet'
 import { decodeAddress } from '@polkadot/util-crypto'
 import { u8aEq } from '@polkadot/util'
 import AsymmetricPairABI from '../abis/AsymmetricPair.json'
-
-// Gas limit for dry-run calls
-const DRY_GAS = { refTime: BigInt('50000000000'), proofSize: BigInt('1000000') }
-const INSTANTIATE_GAS = {
-  refTime: BigInt('200000000000'),
-  proofSize: BigInt('4000000')
-}
+import {
+  isTxPipelineError,
+  makeDryRunGas,
+  sendContractTx,
+  sendInstantiateTx
+} from './txPipeline'
 
 export interface CurveSide {
   k: string
@@ -48,7 +46,28 @@ class AsymmetricContractService {
 
   private makeDryGas() {
     if (!this.api) throw new Error('API not connected')
-    return this.api.registry.createType('WeightV2', DRY_GAS) as any // eslint-disable-line @typescript-eslint/no-unnecessary-type-assertion
+    return makeDryRunGas(this.api)
+  }
+
+  /** Contract write through the shared pipeline; resolves the tx hash once
+   *  finalized. */
+  private async send(
+    c: ContractPromise,
+    method: string,
+    account: InjectedAccountWithMeta,
+    args: unknown[]
+  ): Promise<string> {
+    if (!this.api) throw new Error('API not connected')
+    const { txHash } = await sendContractTx({
+      api: this.api,
+      contract: c,
+      method,
+      address: account.address,
+      args,
+      describeError: (_err, variant) =>
+        `${method} would revert on-chain: ${variant}`
+    })
+    return txHash
   }
 
   private getContract(contractAddress: string): ContractPromise {
@@ -82,11 +101,6 @@ class AsymmetricContractService {
     account: InjectedAccountWithMeta
   ): Promise<string> {
     if (!this.api) throw new Error('API not connected')
-    const signer = getSignerFor(account.address)
-    const gasLimit = this.api.registry.createType(
-      'WeightV2',
-      INSTANTIATE_GAS
-    ) as any
 
     const code = new CodePromise(
       this.api,
@@ -94,58 +108,52 @@ class AsymmetricContractService {
       (bundle.source as any)?.wasm
     )
 
-    return await new Promise<string>((resolve, reject) => {
-      const tx = code.tx['new'](
-        { gasLimit, storageDepositLimit: null },
-        baseToken,
-        quoteToken,
-        buyGamma,
-        BigInt(buyMaxCapacity),
-        buyFeeBps,
-        sellGamma,
-        BigInt(sellMaxCapacity),
-        sellFeeBps
+    // The constructor is simulated first (no fixed gas limit); a failed
+    // simulation never reaches the wallet. Finalized only: the caller funds
+    // this address right after, so an in-block instantiation that gets
+    // reorged out would strand the funds.
+    let events: unknown[]
+    try {
+      ;({ events } = await sendInstantiateTx({
+        api: this.api,
+        code,
+        constructorName: 'new',
+        address: account.address,
+        args: [
+          baseToken,
+          quoteToken,
+          buyGamma,
+          BigInt(buyMaxCapacity),
+          buyFeeBps,
+          sellGamma,
+          BigInt(sellMaxCapacity),
+          sellFeeBps
+        ]
+      }))
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      throw new Error('Instantiation failed: ' + msg)
+    }
+
+    // Match only the Instantiated event where deployer == our account
+    // (guards against picking up events from other contracts in the same block)
+    const deployerBytes = decodeAddress(account.address)
+    const instantiatedEvent = (events as any[]).find(
+      ({ event }: any) =>
+        event?.section === 'contracts' &&
+        event?.method === 'Instantiated' &&
+        u8aEq(decodeAddress(event.data[0].toString()), deployerBytes)
+    )
+    if (!instantiatedEvent) {
+      throw new Error(
+        'Contract instantiated but Instantiated event not found for this account'
       )
-
-      // Decode deployer pubkey once for comparison (prefix-agnostic)
-      const deployerBytes = decodeAddress(account.address)
-
-      tx.signAndSend(account.address, { signer }, (result: any) => {
-        if (result.dispatchError) {
-          reject(
-            new Error(
-              'Instantiation failed: ' + result.dispatchError.toString()
-            )
-          )
-          return
-        }
-        // Finalized only: the caller funds this address right after, so an
-        // in-block instantiation that gets reorged out would strand the funds.
-        if (result.status.isFinalized) {
-          // Match only the Instantiated event where deployer == our account
-          // (guards against picking up events from other contracts in the same block)
-          const instantiatedEvent = result.events?.find(
-            ({ event }: any) =>
-              event.section === 'contracts' &&
-              event.method === 'Instantiated' &&
-              u8aEq(decodeAddress(event.data[0].toString()), deployerBytes)
-          )
-          if (instantiatedEvent) {
-            const contractAddress = instantiatedEvent.event.data[1].toString()
-            if (process.env.NODE_ENV !== 'production') {
-              console.log('[instantiate] deployed contract:', contractAddress)
-            }
-            resolve(contractAddress)
-          } else {
-            reject(
-              new Error(
-                'Contract instantiated but Instantiated event not found for this account'
-              )
-            )
-          }
-        }
-      }).catch(reject)
-    })
+    }
+    const contractAddress = instantiatedEvent.event.data[1].toString()
+    if (process.env.NODE_ENV !== 'production') {
+      console.log('[instantiate] deployed contract:', contractAddress)
+    }
+    return contractAddress
   }
 
   // ── Queries ───────────────────────────────────────────────────
@@ -238,68 +246,26 @@ class AsymmetricContractService {
     account: InjectedAccountWithMeta
   ): Promise<string> {
     const c = this.getContract(contractAddress)
-    const signer = getSignerFor(account.address)
-
-    const { gasRequired, output } = await c.query.deployLiquidity(
-      account.address,
-      { gasLimit: this.makeDryGas() },
-      buyK,
-      sellK
-    )
-
-    // Check for ink!-level errors in the dry-run.
-    // pallet_contracts always returns Ok for ContractReverted in RPC dry-run,
-    // but the output contains the contract's Err variant.
-    if (output) {
-      const json = output.toJSON() as any
-      const errVariant = json?.err ?? json?.Err
-      if (errVariant !== undefined && errVariant !== null) {
-        // Query the actual owner to provide a clear diagnosis
+    try {
+      return await this.send(c, 'deployLiquidity', account, [buyK, sellK])
+    } catch (err) {
+      // A contract-level rejection is most often an owner mismatch: query the
+      // stored owner to give a clear diagnosis (still nothing was sent).
+      if (isTxPipelineError(err) && err.code === 'CONTRACT_ERROR') {
         const storedOwner = await this.getOwner(
           contractAddress,
           account.address
-        )
-        console.error(
-          `[deployLiquidity] dry-run revert:`,
-          JSON.stringify(errVariant),
-          `\n  contract: ${contractAddress}`,
-          `\n  stored owner: ${storedOwner}`,
-          `\n  caller (account): ${account.address}`
         )
         const ownerMismatch =
           storedOwner && storedOwner !== account.address
             ? ` (owner is ${storedOwner.slice(0, 10)}…, caller is ${account.address.slice(0, 10)}…)`
             : ''
         throw new Error(
-          `deployLiquidity reverted: ${JSON.stringify(errVariant)}${ownerMismatch}`
+          `deployLiquidity reverted: ${err.variant ?? 'Unknown'}${ownerMismatch}`
         )
       }
+      throw err
     }
-
-    // Use gasRequired from the dry-run (ABI is correct, dry-run simulates success path).
-    // Double it as a safety buffer against execution-time overhead differences.
-    const gasWeight = (gasRequired as any).toJSON?.() ?? gasRequired
-    const execGas = this.api!.registry.createType('WeightV2', {
-      refTime: BigInt(gasWeight?.refTime ?? '50000000000') * 2n,
-      proofSize: BigInt(gasWeight?.proofSize ?? '1000000') * 2n
-    }) as any
-
-    return await new Promise<string>((resolve, reject) => {
-      c.tx
-        .deployLiquidity(
-          { gasLimit: execGas, storageDepositLimit: null },
-          buyK,
-          sellK
-        )
-        .signAndSend(account.address, { signer }, (result: any) => {
-          if (result.dispatchError) {
-            reject(new Error(result.dispatchError.toString()))
-          } else if (result.status.isFinalized) {
-            resolve(result.txHash.toHex())
-          }
-        })
-        .catch(reject)
-    })
   }
 
   /**
@@ -314,7 +280,6 @@ class AsymmetricContractService {
     account: InjectedAccountWithMeta
   ): Promise<string> {
     const c = this.getContract(contractAddress)
-    const signer = getSignerFor(account.address)
 
     const args = [
       isBuy,
@@ -323,27 +288,7 @@ class AsymmetricContractService {
       newFeeBps !== null ? newFeeBps : null
     ]
 
-    const { gasRequired } = await c.query.updateCurveParameters(
-      account.address,
-      { gasLimit: this.makeDryGas() },
-      ...args
-    )
-
-    return await new Promise<string>((resolve, reject) => {
-      c.tx
-        .updateCurveParameters(
-          { gasLimit: gasRequired as any, storageDepositLimit: null },
-          ...args
-        )
-        .signAndSend(account.address, { signer }, (result: any) => {
-          if (result.dispatchError) {
-            reject(new Error(result.dispatchError.toString()))
-          } else if (result.status.isFinalized) {
-            resolve(result.txHash.toHex())
-          }
-        })
-        .catch(reject)
-    })
+    return this.send(c, 'updateCurveParameters', account, args)
   }
 
   /**
@@ -356,31 +301,7 @@ class AsymmetricContractService {
     account: InjectedAccountWithMeta
   ): Promise<string> {
     const c = this.getContract(contractAddress)
-    const signer = getSignerFor(account.address)
-
-    const { gasRequired } = await c.query.setManager(
-      account.address,
-      { gasLimit: this.makeDryGas() },
-      newManager,
-      guardrails
-    )
-
-    return await new Promise<string>((resolve, reject) => {
-      c.tx
-        .setManager(
-          { gasLimit: gasRequired as any, storageDepositLimit: null },
-          newManager,
-          guardrails
-        )
-        .signAndSend(account.address, { signer }, (result: any) => {
-          if (result.dispatchError) {
-            reject(new Error(result.dispatchError.toString()))
-          } else if (result.status.isFinalized) {
-            resolve(result.txHash.toHex())
-          }
-        })
-        .catch(reject)
-    })
+    return this.send(c, 'setManager', account, [newManager, guardrails])
   }
 
   /**
@@ -393,31 +314,7 @@ class AsymmetricContractService {
     account: InjectedAccountWithMeta
   ): Promise<string> {
     const c = this.getContract(contractAddress)
-    const signer = getSignerFor(account.address)
-
-    const { gasRequired } = await c.query.asymmetricSwap(
-      account.address,
-      { gasLimit: this.makeDryGas() },
-      amountIn,
-      isBuy
-    )
-
-    return await new Promise<string>((resolve, reject) => {
-      c.tx
-        .asymmetricSwap(
-          { gasLimit: gasRequired as any, storageDepositLimit: null },
-          amountIn,
-          isBuy
-        )
-        .signAndSend(account.address, { signer }, (result: any) => {
-          if (result.dispatchError) {
-            reject(new Error(result.dispatchError.toString()))
-          } else if (result.status.isFinalized) {
-            resolve(result.txHash.toHex())
-          }
-        })
-        .catch(reject)
-    })
+    return this.send(c, 'asymmetricSwap', account, [amountIn, isBuy])
   }
 }
 

@@ -4,6 +4,8 @@
  * `hdrGroups`).
  */
 import { NETWORK } from '../../config/contracts'
+import { FEATURE_FLAGS, type FeatureFlags } from '../../config/featureFlags'
+import { isPathEnabled } from '../../routers/routeModes'
 
 export type NavItem = {
   key: string
@@ -15,7 +17,7 @@ export type NavItem = {
 
 export type MoreItem = NavItem & { note: string }
 
-export const PRIMARY_NAV: NavItem[] = [
+const ALL_PRIMARY_NAV: NavItem[] = [
   { key: 'swap', label: 'Swap', to: '/swap', match: ['/trade'] },
   {
     key: 'pools',
@@ -33,8 +35,8 @@ export const faucetNavItems = (network: string): MoreItem[] =>
     ? []
     : [{ key: 'faucet', label: 'Faucet', note: 'Test tokens', to: '/faucet' }]
 
-export const MORE_NAV: MoreItem[] = [
-  ...faucetNavItems(NETWORK.name),
+const allMoreNav = (network: string): MoreItem[] => [
+  ...faucetNavItems(network),
   { key: 'spot', label: 'Spot', note: 'Orderbook', to: '/spot' },
   {
     key: 'social',
@@ -86,6 +88,19 @@ export const MORE_NAV: MoreItem[] = [
   { key: 'docs', label: 'Docs', note: 'Guides', to: '/docs' }
 ]
 
+// An entry of a disabled mode (REACT_APP_ENABLE_<MODE>=false) is not shown.
+const enabled = <T extends { to?: string }>(items: T[], flags: FeatureFlags) =>
+  items.filter(i => !i.to || isPathEnabled(i.to, flags))
+
+export const buildPrimaryNav = (flags: FeatureFlags): NavItem[] =>
+  enabled(ALL_PRIMARY_NAV, flags)
+
+export const buildMoreNav = (flags: FeatureFlags, network: string): MoreItem[] =>
+  enabled(allMoreNav(network), flags)
+
+export const PRIMARY_NAV: NavItem[] = buildPrimaryNav(FEATURE_FLAGS)
+export const MORE_NAV: MoreItem[] = buildMoreNav(FEATURE_FLAGS, NETWORK.name)
+
 export type MenuLink = {
   label: string
   to?: string
@@ -94,7 +109,7 @@ export type MenuLink = {
   soon?: boolean
 }
 
-export const SETTINGS_GROUPS: { title: string; items: MenuLink[] }[] = [
+const ALL_SETTINGS_GROUPS: { title: string; items: MenuLink[] }[] = [
   {
     title: 'Navigation',
     items: [
@@ -123,6 +138,16 @@ export const SETTINGS_GROUPS: { title: string; items: MenuLink[] }[] = [
     ]
   }
 ]
+
+export const buildSettingsGroups = (
+  flags: FeatureFlags
+): { title: string; items: MenuLink[] }[] =>
+  ALL_SETTINGS_GROUPS.map(g => ({
+    ...g,
+    items: enabled(g.items, flags)
+  }))
+
+export const SETTINGS_GROUPS = buildSettingsGroups(FEATURE_FLAGS)
 
 export const isActive = (item: NavItem, pathname: string) =>
   pathname === item.to ||
