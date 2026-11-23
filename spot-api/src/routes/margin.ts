@@ -20,8 +20,25 @@ import {
 } from '../middleware/readSession';
 import { requireAdmin } from '../middleware/adminGuard';
 import { z } from 'zod';
+import { config } from '../config';
 
 const router = Router();
+
+// Backend kill-switch (MARGIN_ENABLED). The margin ledger has no on-chain
+// custody, so every user-facing route is refused before validation and before
+// a signature nonce is consumed. Admin price-health routes stay reachable.
+function requireMarginEnabled(
+  _req: Request,
+  res: Response,
+  next: NextFunction,
+) {
+  if (!config.margin.enabled) {
+    return res
+      .status(409)
+      .json({ error: 'Margin trading is disabled', code: 'MARGIN_DISABLED' });
+  }
+  next();
+}
 
 const MarginOverviewReadSchema = z.object({
   address: ss58Address,
@@ -32,7 +49,10 @@ const MarginOverviewReadSchema = z.object({
 
 // ─── Read ────────────────────────────────────────────────────────
 
-router.get('/', async (req: Request, res: Response, next: NextFunction) => {
+router.get(
+  '/',
+  requireMarginEnabled,
+  async (req: Request, res: Response, next: NextFunction) => {
   try {
     const parsed = readAuthSchema(req, MarginOverviewReadSchema).safeParse({
         ...req.query,
@@ -57,7 +77,8 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
   } catch (err) {
     next(err);
   }
-});
+  },
+);
 
 router.get(
   '/price-health',
@@ -103,6 +124,7 @@ router.post(
 
 router.post(
   '/collateral/deposit',
+  requireMarginEnabled,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const parsed = MarginCollateralSchema.safeParse(req.body);
@@ -137,6 +159,7 @@ router.post(
 
 router.post(
   '/collateral/withdraw',
+  requireMarginEnabled,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const parsed = MarginCollateralSchema.safeParse(req.body);
@@ -173,6 +196,7 @@ router.post(
 
 router.post(
   '/positions',
+  requireMarginEnabled,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const parsed = MarginOpenPositionSchema.safeParse(req.body);
@@ -214,6 +238,7 @@ router.post(
 
 router.post(
   '/positions/:id/close',
+  requireMarginEnabled,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const parsed = MarginClosePositionSchema.safeParse(req.body);
@@ -246,6 +271,7 @@ router.post(
 
 router.post(
   '/positions/:id/liquidate',
+  requireMarginEnabled,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const parsed = MarginLiquidatePositionSchema.safeParse(req.body);

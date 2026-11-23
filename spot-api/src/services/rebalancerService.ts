@@ -1,6 +1,4 @@
 import { Decimal } from '@prisma/client/runtime/library';
-import * as fs from 'fs/promises';
-import * as path from 'path';
 import { ApiPromise, Keyring, WsProvider } from '@polkadot/api';
 import { ContractPromise } from '@polkadot/api-contract';
 import { cryptoWaitReady, decodeAddress } from '@polkadot/util-crypto';
@@ -8,9 +6,11 @@ import { u8aEq } from '@polkadot/util';
 import prisma from '../db';
 import { config } from '../config';
 import { log } from '../utils/logger';
+import { readContractMetadataAsync } from '../utils/contractMetadata';
 import { waitForFinalizedTx } from '../utils/finalizedTx';
 import { dryRunGasLimit, txGasLimit } from '../utils/contractGas';
 import { readContractOptionalAccount } from '../utils/contractResult';
+import { accountAddressFilter, isSameAccount } from '../utils/validation';
 import {
   asymmetricService,
   isCoolingDown,
@@ -20,10 +20,6 @@ import {
 // ─── Constants ──────────────────────────────────────────────────
 
 const EXPONENTIAL_BACKOFF_BASE_MS = 10_000; // 10s → 20s → 40s
-const ASYMMETRIC_PAIR_ABI_PATH = path.resolve(
-  __dirname,
-  '../../../lunes-dex-main/src/abis/AsymmetricPair.json',
-);
 const ACCOUNT_REGEX = /^[1-9A-HJ-NP-Za-km-z]{32,64}$/;
 const PLANCKS_PER_UNIT = new Decimal('1000000000000');
 
@@ -33,6 +29,53 @@ function unitsToPlancks(value: string | number) {
 
 function plancksToUnits(value: string | number | bigint) {
   return new Decimal(value.toString()).div(PLANCKS_PER_UNIT).toNumber();
+}
+
+// ─── Contract rejection ─────────────────────────────────────────
+
+/**
+ * The AsymmetricPair contract itself refused the call (the dry-run returned
+ * `Ok(Err(..))` / REVERT). Deterministic: resubmitting the same call cannot
+ * succeed, so it must never be signed, retried or counted as a retry.
+ * Callers match on `code` rather than `instanceof` so module mocks keep working.
+ */
+export class AsymmetricContractRejectedError extends Error {
+  readonly code = 'ASYMMETRIC_CONTRACT_REJECTED';
+
+  constructor(readonly contractError: string) {
+    super(`AsymmetricPair rejected the curve update: ${contractError}`);
+    this.name = 'AsymmetricContractRejectedError';
+  }
+}
+
+function errorVariantName(err: unknown) {
+  if (typeof err === 'string') return err;
+  if (err && typeof err === 'object') return Object.keys(err)[0] ?? 'Unknown';
+  return String(err);
+}
+
+/**
+ * Name of the contract-level rejection in an `update_curve_parameters`
+ * dry-run, or null when the message would succeed. pallet-contracts reports
+ * a contract `Err` as a successful dispatch (`result.isOk`) carrying the
+ * REVERT flag, so `result.isErr` alone never sees it.
+ */
+function dryRunRejection(result: any, output: any): string | null {
+  const json = typeof output?.toJSON === 'function' ? output.toJSON() : null;
+  if (json && typeof json === 'object') {
+    const langError = json.err ?? json.Err;
+    if (langError !== undefined && langError !== null) {
+      return errorVariantName(langError);
+    }
+    const inner = json.ok ?? json.Ok;
+    const contractError =
+      inner && typeof inner === 'object' ? (inner.err ?? inner.Err) : null;
+    if (contractError !== undefined && contractError !== null) {
+      return errorVariantName(contractError);
+    }
+  }
+  if (result?.isOk && result.asOk?.flags?.isRevert) return 'Reverted';
+  return null;
 }
 
 // ─── Rebalancer Service ─────────────────────────────────────────
@@ -69,10 +112,11 @@ class RebalancerService {
 
       // Load ABI if available (graceful — contract may not be deployed yet)
       try {
-        const raw = await fs.readFile(ASYMMETRIC_PAIR_ABI_PATH, 'utf-8');
-        this.asymmetricPairAbi = JSON.parse(raw);
-      } catch {
+        this.asymmetricPairAbi =
+          await readContractMetadataAsync('AsymmetricPair');
+      } catch (err: unknown) {
         log.warn(
+          { err },
           '[Rebalancer] AsymmetricPair ABI not found — on-chain updates disabled',
         );
       }
@@ -96,14 +140,21 @@ class RebalancerService {
     userAddress: string,
     acquiredAmount: number,
   ) {
-    let strategy = await prisma.asymmetricStrategy.findFirst({
+    // The event carries addresses in the chain's SS58 prefix while rows may
+    // be stored under another encoding (M-09): rows are scoped by pair and
+    // the account match runs on bytes, in memory.
+    const candidates = await prisma.asymmetricStrategy.findMany({
       where: {
-        pairAddress,
-        userAddress,
+        pairAddress: accountAddressFilter(pairAddress),
         isAutoRebalance: true,
         status: { in: ['ACTIVE', 'COOLING_DOWN'] },
       },
+      orderBy: { createdAt: 'desc' },
     });
+    const accountStrategies = candidates.filter((row) =>
+      isSameAccount(row.userAddress, userAddress),
+    );
+    const strategy = accountStrategies[0];
 
     if (!strategy) {
       log.warn(
@@ -113,7 +164,9 @@ class RebalancerService {
       return;
     }
 
-    if (strategy.agentId) return; // AI agent managing this — backend stays out
+    // AI agent managing this — backend stays out. Legacy duplicate rows for
+    // the same account + contract count too, whichever row comes first.
+    if (accountStrategies.some((row) => row.agentId)) return;
 
     await this.safeRebalance(strategy, acquiredAmount);
   }
@@ -164,6 +217,65 @@ class RebalancerService {
     if (!managerAddress || !relayerAddress) return false;
     if (managerAddress === relayerAddress) return true;
     return u8aEq(decodeAddress(managerAddress), decodeAddress(relayerAddress));
+  }
+
+  /** On-chain limits the owner put on the manager; null when not ready. */
+  async getGuardrails(contractAddress: string) {
+    const isReady = await this.ensureReady();
+    const caller = await this.getRelayerAddress();
+    if (!isReady || !caller || !this.api || !this.asymmetricPairAbi) {
+      return null;
+    }
+
+    const contract = new ContractPromise(
+      this.api as any,
+      this.asymmetricPairAbi,
+      contractAddress,
+    );
+    const { output, result } = await contract.query.getGuardrails(caller, {
+      gasLimit: dryRunGasLimit(this.api),
+      storageDepositLimit: null,
+    });
+
+    if (result.isErr || !output) {
+      throw new Error('Failed to query asymmetric guardrails');
+    }
+
+    const json = output.toJSON() as any;
+    const guardrails = json?.ok ?? json?.Ok;
+    const canChangeCapacity =
+      guardrails?.canChangeCapacity ?? guardrails?.can_change_capacity;
+    if (typeof canChangeCapacity !== 'boolean') {
+      throw new Error('Malformed asymmetric guardrails response');
+    }
+
+    return {
+      gammaMin: Number(guardrails.gammaMin ?? guardrails.gamma_min),
+      gammaMax: Number(guardrails.gammaMax ?? guardrails.gamma_max),
+      canChangeCapacity,
+    };
+  }
+
+  /**
+   * Why the relayer cannot change this pair's capacity right now, or null
+   * when it can. Read-only (no gas). Throws when the chain cannot be read.
+   */
+  private async capacityUpdateBlocker(contractAddress: string) {
+    if (!(await this.isManagedByRelayer(contractAddress))) {
+      return 'NOT_DELEGATED';
+    }
+    const guardrails = await this.getGuardrails(contractAddress);
+    if (!guardrails) throw new Error('Asymmetric guardrails unavailable');
+    return guardrails.canChangeCapacity ? null : 'CAPACITY_CHANGE_NOT_ALLOWED';
+  }
+
+  /** A rebalance that cannot succeed: nothing is sent, nothing is retried. */
+  private async skipRebalance(strategy: any, reason: string) {
+    log.warn(
+      { strategyId: strategy.id, pairAddress: strategy.pairAddress, reason },
+      '[Sentinel] Rebalance skipped. No transaction sent',
+    );
+    await asymmetricService.recordSkipped(strategy.id, reason);
   }
 
   async getCurveState(contractAddress: string, isBuySide: boolean) {
@@ -251,6 +363,24 @@ class RebalancerService {
       return;
     }
 
+    // Pre-flight on free reads: never spend relayer gas on a call the
+    // contract is certain to reject (no delegation / guardrails).
+    let blocker: string | null;
+    try {
+      blocker = await this.capacityUpdateBlocker(strategy.pairAddress);
+    } catch (error) {
+      // Fail closed: nothing is signed without a readable on-chain state.
+      log.warn(
+        { err: error, strategyId: strategy.id },
+        '[Sentinel] Pre-flight read failed. Rebalance deferred',
+      );
+      return;
+    }
+    if (blocker) {
+      await this.skipRebalance(strategy, blocker);
+      return;
+    }
+
     for (let attempt = 0; attempt < asymmetricService.MAX_RETRIES; attempt++) {
       try {
         if (attempt > 0) {
@@ -282,6 +412,15 @@ class RebalancerService {
         );
         return;
       } catch (error) {
+        if (error instanceof AsymmetricContractRejectedError) {
+          // Same call, same answer: retrying would only burn relayer fees.
+          await this.skipRebalance(
+            strategy,
+            `CONTRACT_REJECTED:${error.contractError}`,
+          );
+          return;
+        }
+
         const errorMsg = error instanceof Error ? error.message : String(error);
         log.error(
           { attempt: attempt + 1, errorMsg },
@@ -386,18 +525,24 @@ class RebalancerService {
         : null;
 
     // Dry-run to estimate gas (same pattern as settlementService.ts)
-    const { gasRequired, result } = await contract.query.updateCurveParameters(
-      this.relayer.address,
-      { gasLimit: dryRunGasLimit(this.api), storageDepositLimit: null },
-      input.isBuySide,
-      input.newGamma ?? null,
-      nextCapacity,
-      input.newFeeTargetBps ?? null,
-    );
+    const { gasRequired, result, output } =
+      await contract.query.updateCurveParameters(
+        this.relayer.address,
+        { gasLimit: dryRunGasLimit(this.api), storageDepositLimit: null },
+        input.isBuySide,
+        input.newGamma ?? null,
+        nextCapacity,
+        input.newFeeTargetBps ?? null,
+      );
 
     if (result.isErr) {
       throw new Error(`[Rebalancer] Gas dry-run failed: ${result.toString()}`);
     }
+
+    // A contract-level Err is a "successful" dispatch: submitting it would
+    // pay for an extrinsic that reverts. Abort before anything is signed.
+    const rejection = dryRunRejection(result, output);
+    if (rejection) throw new AsymmetricContractRejectedError(rejection);
 
     return waitForFinalizedTx('rebalancer.updateCurveParameters', (callback) =>
       contract.tx

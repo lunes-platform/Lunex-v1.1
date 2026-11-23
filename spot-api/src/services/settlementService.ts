@@ -30,6 +30,7 @@ import {
   readContractBalance,
   readContractBoolean,
 } from '../utils/contractResult';
+import { ApiError } from '../middleware/errors';
 
 type PairSettlementSnapshot = {
   symbol: string;
@@ -74,6 +75,13 @@ export type TradeSettlementInput = {
  */
 export const SETTLEMENT_TX_MORTALITY_BLOCKS = 64;
 
+/**
+ * After a failed initialize() (ABI missing, node unreachable at boot, ...)
+ * ensureReady() fails fast for this long, then the next use re-initializes.
+ * A failed init must never be cached for the life of the process.
+ */
+export const SETTLEMENT_INIT_RETRY_BACKOFF_MS = 5_000;
+
 /** Persisted before broadcast so an ambiguous outcome can be reconciled. */
 export type SettlementSubmission = {
   txHash: string;
@@ -110,7 +118,57 @@ export type SettlementResult = {
    * and the settling extrinsic hash is not known here.
    */
   alreadySettled?: boolean;
+  /**
+   * FAILED for a reason not attributable to the trade (service unavailable,
+   * RPC/transport error before anything was broadcast). The caller must not
+   * count it against the trade's retry budget.
+   */
+  infrastructureFailure?: boolean;
 };
+
+export type CancelOrderResult =
+  | { status: 'CANCELLED'; txHash: string }
+  /**
+   * The nonce is already cancelled at the FINALIZED head (earlier cancel
+   * landed, or the maker cancelled directly): idempotent success, nothing
+   * was broadcast by this call (or our copy reverted).
+   */
+  | { status: 'ALREADY_CANCELLED' };
+
+export type CancelOrderHooks = {
+  /**
+   * Called with the signed extrinsic's hash/nonce/era right BEFORE it is
+   * broadcast. If it throws, nothing is broadcast (fail closed).
+   */
+  onBeforeBroadcast?: (submission: SettlementSubmission) => Promise<void>;
+};
+
+/**
+ * cancel_order_for cannot apply: the nonce is fully filled at the finalized
+ * head (OrderAlreadyFilled). Maps to HTTP 409.
+ */
+export class OrderAlreadyFilledOnChainError extends ApiError {
+  constructor(message: string) {
+    super(409, 'ORDER_ALREADY_FILLED', message);
+    // ApiError pins its own prototype; restore ours so instanceof works.
+    Object.setPrototypeOf(this, OrderAlreadyFilledOnChainError.prototype);
+  }
+}
+
+/**
+ * cancel_order_for was broadcast but its outcome is unknown (timeout before
+ * finality, dropped, RPC error). It may still land within its mortal era;
+ * the cancellation must be reconciled (is_nonce_cancelled at the finalized
+ * head), and a retry is idempotent (ALREADY_CANCELLED).
+ */
+export class CancelOutcomeUnknownError extends Error {
+  constructor(
+    message: string,
+    public readonly submission: SettlementSubmission,
+  ) {
+    super(message);
+  }
+}
 
 export type SubmissionReconciliation =
   | ExtrinsicReconciliation
@@ -126,6 +184,25 @@ class DefinitiveSettlementFailure extends Error {}
 
 /** The contract already settled this fill (TradeAlreadySettled). */
 class FillAlreadySettled extends Error {}
+
+/**
+ * An RPC/transport step failed BEFORE anything was broadcast (node
+ * unreachable, WS dropped). Not attributable to the trade being settled.
+ */
+class SettlementInfrastructureError extends Error {}
+
+async function asInfrastructureStep<T>(
+  step: string,
+  run: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await run();
+  } catch (err: unknown) {
+    throw new SettlementInfrastructureError(
+      `${step} failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
 
 /**
  * Variant name of a contract-level `Err` in a decoded MessageResult
@@ -280,19 +357,27 @@ export function signatureToBytes(sig: string): number[] {
   );
 }
 
-function nonceToU64(nonce: string) {
-  const digits = nonce.replace(/\D/g, '');
-  if (!digits) {
-    throw new Error(`Invalid numeric nonce: ${nonce}`);
-  }
+const MAX_U64 = 18446744073709551615n;
 
-  const trimmed = digits.slice(-20);
-  const parsed = BigInt(trimmed);
-  const maxU64 = BigInt('18446744073709551615');
-  if (parsed > maxU64) {
-    return BigInt(trimmed.slice(-19));
+/**
+ * The order nonce as the on-chain `u64` key of (maker, nonce). Only a
+ * canonical decimal u64 (no sign, no leading zeros, no other characters, at
+ * most u64::MAX) is accepted: any lossy mapping would let two distinct DB
+ * nonces collide on the same on-chain order slot.
+ */
+export function nonceToU64(nonce: string): bigint {
+  if (typeof nonce !== 'string' || !/^(0|[1-9][0-9]{0,19})$/.test(nonce)) {
+    throw new Error(
+      `Invalid order nonce (expected a canonical decimal u64): ${String(
+        nonce,
+      ).slice(0, 32)}`,
+    );
   }
-  return parsed;
+  const value = BigInt(nonce);
+  if (value > MAX_U64) {
+    throw new Error(`Invalid order nonce (exceeds u64): ${nonce}`);
+  }
+  return value;
 }
 
 /**
@@ -472,6 +557,7 @@ class SpotSettlementService {
   private isNonceCancelledMethodKey: string | null = null;
   private cancelOrderForMethodKey: string | null = null;
   private initPromise: Promise<boolean> | null = null;
+  private initRetryNotBefore = 0;
 
   // Relayer nonce pipeline. settle_trade is submitted concurrently (throttled
   // by MAX_SETTLE_CONCURRENCY) instead of serialized one-per-finalized-block.
@@ -515,13 +601,23 @@ class SpotSettlementService {
     }
 
     if (!this.initPromise) {
+      // A failed init is retried on a later use (after a short backoff)
+      // instead of being cached for the life of the process.
+      if (Date.now() < this.initRetryNotBefore) return false;
       this.initPromise = this.initialize();
     }
 
-    return this.initPromise;
+    const attempt = this.initPromise;
+    const ready = await attempt;
+    if (!ready && this.initPromise === attempt) {
+      this.initPromise = null;
+      this.initRetryNotBefore = Date.now() + SETTLEMENT_INIT_RETRY_BACKOFF_MS;
+    }
+    return ready;
   }
 
   private async initialize() {
+    let provider: WsProvider | null = null;
     try {
       await cryptoWaitReady();
 
@@ -529,7 +625,7 @@ class SpotSettlementService {
         config.blockchain.spotContractMetadataPath,
       );
       const metadata = JSON.parse(await fs.readFile(metadataPath, 'utf-8'));
-      const provider = new WsProvider(config.blockchain.wsUrl);
+      provider = new WsProvider(config.blockchain.wsUrl);
       const api = await ApiPromise.create({ provider });
       await api.isReady;
 
@@ -593,6 +689,7 @@ class SpotSettlementService {
         log.warn(
           '[SpotSettlement] Required contract methods not found in contract metadata',
         );
+        await this.releaseProvider(provider);
         return false;
       }
 
@@ -616,7 +713,18 @@ class SpotSettlementService {
         { err: error },
         '[SpotSettlement] Failed to initialize settlement service',
       );
+      await this.releaseProvider(provider);
       return false;
+    }
+  }
+
+  /** A failed init attempt must not leave its WS connection behind. */
+  private async releaseProvider(provider: WsProvider | null) {
+    if (!provider) return;
+    try {
+      await provider.disconnect();
+    } catch (err: unknown) {
+      log.warn({ err }, '[SpotSettlement] Failed to release WS provider');
     }
   }
 
@@ -930,6 +1038,117 @@ class SpotSettlementService {
     ]);
   }
 
+  /**
+   * Signs `extrinsic` with an explicit mortal era anchored on the finalized
+   * head: it is only valid in blocks [birth, birth + MORTALITY). This bounds
+   * how long an ambiguous submission can still land, so reconciliation can
+   * prove "not included" from finalized data alone (BE-07).
+   */
+  private async signMortal(
+    extrinsic: {
+      signAsync(signer: unknown, options: unknown): Promise<unknown>;
+      hash: { toHex(): string };
+    },
+    relayerNonce: bigint,
+  ): Promise<SettlementSubmission> {
+    const api = this.api!;
+    const { birthHash, birthBlock } = await asInfrastructureStep(
+      'finalized head',
+      async () => {
+        const hash = await api.rpc.chain.getFinalizedHead();
+        const header = await api.rpc.chain.getHeader(hash);
+        return { birthHash: hash, birthBlock: header.number.toNumber() };
+      },
+    );
+    const era = api.registry.createType('ExtrinsicEra', {
+      current: birthBlock,
+      period: SETTLEMENT_TX_MORTALITY_BLOCKS,
+    });
+    await asInfrastructureStep('sign extrinsic', () =>
+      extrinsic.signAsync(this.relayer!, {
+        nonce: relayerNonce,
+        blockHash: birthHash,
+        era,
+      }),
+    );
+    return {
+      txHash: extrinsic.hash.toHex(),
+      relayerNonce: Number(relayerNonce),
+      birthBlock,
+      mortality: SETTLEMENT_TX_MORTALITY_BLOCKS,
+    };
+  }
+
+  /**
+   * Broadcasts a signed extrinsic and resolves with `txHash` only once it is
+   * FINALIZED without a dispatch error. Rejects with
+   * DefinitiveSettlementFailure when it can never apply (finalized dispatch
+   * error, Invalid, Usurped); any other rejection is ambiguous.
+   */
+  private sendUntilFinalized(
+    extrinsic: {
+      send(cb: (txResult: any) => void): Promise<() => void>;
+    },
+    label: string,
+    txHash: string,
+  ): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      let unsub: (() => void) | undefined;
+      let done = false;
+      const finish = (fn: () => void) => {
+        if (done) return;
+        done = true;
+        if (unsub) unsub();
+        fn();
+      };
+
+      extrinsic
+        .send(
+          (txResult: {
+            status: Record<string, boolean | undefined>;
+            dispatchError?: { toString(): string };
+          }) => {
+            const status = txResult.status ?? {};
+            // Definitive: the pool rejected it or another extrinsic took
+            // its nonce — it can never be included.
+            if (status.isInvalid || status.isUsurped) {
+              finish(() =>
+                reject(
+                  new DefinitiveSettlementFailure(
+                    `${label} ${status.isInvalid ? 'Invalid' : 'Usurped'}`,
+                  ),
+                ),
+              );
+              return;
+            }
+            // Ambiguous: dropped from the local pool / finality timeout —
+            // it may still be gossiped and included elsewhere.
+            if (status.isDropped || status.isFinalityTimeout) {
+              finish(() =>
+                reject(new Error(`${label} dropped / finality timeout`)),
+              );
+              return;
+            }
+            // Only finalized state is final: an error (or success) in a
+            // non-finalized block can be reorged out and re-included.
+            if (status.isFinalized) {
+              if (txResult.dispatchError) {
+                const message = txResult.dispatchError.toString();
+                finish(() => reject(new DefinitiveSettlementFailure(message)));
+                return;
+              }
+              finish(() => resolve(txHash));
+            }
+          },
+        )
+        .then((unsubscribe: () => void) => {
+          unsub = unsubscribe;
+          if (done) unsubscribe();
+        })
+        .catch((err: unknown) => finish(() => reject(err)));
+    });
+  }
+
   private async submitSettlement(
     input: TradeSettlementInput,
     hooks: SettlementHooks = {},
@@ -961,13 +1180,18 @@ class SpotSettlementService {
     ).toString();
     const fillPrice = toSettlementPriceUnits(input.fillPrice, input.pair);
 
-    const { gasRequired, result, output } = await queryMethod(
-      this.relayer.address,
-      { gasLimit: this.dryRunGasLimit(), storageDepositLimit: null },
-      makerOrder,
-      takerOrder,
-      fillAmount,
-      fillPrice,
+    const relayerAddress = this.relayer.address;
+    const { gasRequired, result, output } = await asInfrastructureStep(
+      'settle_trade dry-run',
+      async () =>
+        queryMethod(
+          relayerAddress,
+          { gasLimit: this.dryRunGasLimit(), storageDepositLimit: null },
+          makerOrder,
+          takerOrder,
+          fillAmount,
+          fillPrice,
+        ),
     );
 
     if (result.isErr) {
@@ -999,23 +1223,12 @@ class SpotSettlementService {
     // share a lazily-resolved nonce and the node would silently drop all but
     // one. With it, each in-flight extrinsic is uniquely sequenced; the
     // contract's used_nonces guard still rejects any genuine replay.
-    const relayerNonce = await this.nextNonce();
-    const api = this.api!;
+    const relayerNonce = await asInfrastructureStep('relayer nonce', () =>
+      this.nextNonce(),
+    );
     let submission: SettlementSubmission | null = null;
 
     try {
-      // Explicit mortal era anchored on the finalized head: the extrinsic is
-      // only valid in blocks [birth, birth + MORTALITY). This bounds how long
-      // an ambiguous submission can still land, so reconciliation can prove
-      // "not included" from finalized data alone (BE-07).
-      const birthHash = await api.rpc.chain.getFinalizedHead();
-      const birthHeader = await api.rpc.chain.getHeader(birthHash);
-      const birthBlock = birthHeader.number.toNumber();
-      const era = api.registry.createType('ExtrinsicEra', {
-        current: birthBlock,
-        period: SETTLEMENT_TX_MORTALITY_BLOCKS,
-      });
-
       const extrinsic = txMethod(
         { gasLimit: this.txGasLimit(gasRequired), storageDepositLimit: null },
         makerOrder,
@@ -1023,84 +1236,21 @@ class SpotSettlementService {
         fillAmount,
         fillPrice,
       );
-      await extrinsic.signAsync(this.relayer!, {
-        nonce: relayerNonce,
-        blockHash: birthHash,
-        era,
-      });
-      const signed: SettlementSubmission = {
-        txHash: extrinsic.hash.toHex(),
-        relayerNonce: Number(relayerNonce),
-        birthBlock,
-        mortality: SETTLEMENT_TX_MORTALITY_BLOCKS,
-      };
+      const signed = await this.signMortal(extrinsic, relayerNonce);
 
       // Persist BEFORE broadcast. If this throws (DB error, or the claim was
       // superseded by another worker) nothing has been sent.
       if (hooks.onBeforeBroadcast) {
-        await hooks.onBeforeBroadcast(input.tradeId, signed);
+        await asInfrastructureStep('persist submission', () =>
+          hooks.onBeforeBroadcast!(input.tradeId, signed),
+        );
       }
       submission = signed;
 
-      const txPromise = new Promise<string>((resolve, reject) => {
-        let unsub: (() => void) | undefined;
-        let done = false;
-        const finish = (fn: () => void) => {
-          if (done) return;
-          done = true;
-          if (unsub) unsub();
-          fn();
-        };
-
-        extrinsic
-          .send(
-            (txResult: {
-              status: Record<string, boolean | undefined>;
-              dispatchError?: { toString(): string };
-            }) => {
-              const status = txResult.status ?? {};
-              // Definitive: the pool rejected it or another extrinsic took
-              // its nonce — it can never be included.
-              if (status.isInvalid || status.isUsurped) {
-                finish(() =>
-                  reject(
-                    new DefinitiveSettlementFailure(
-                      `settle_trade ${status.isInvalid ? 'Invalid' : 'Usurped'}`,
-                    ),
-                  ),
-                );
-                return;
-              }
-              // Ambiguous: dropped from the local pool / finality timeout —
-              // it may still be gossiped and included elsewhere.
-              if (status.isDropped || status.isFinalityTimeout) {
-                finish(() =>
-                  reject(new Error('settle_trade dropped / finality timeout')),
-                );
-                return;
-              }
-              // Only finalized state is final: an error (or success) in a
-              // non-finalized block can be reorged out and re-included.
-              if (status.isFinalized) {
-                if (txResult.dispatchError) {
-                  const message = txResult.dispatchError.toString();
-                  finish(() =>
-                    reject(new DefinitiveSettlementFailure(message)),
-                  );
-                  return;
-                }
-                finish(() => resolve(signed.txHash));
-              }
-            },
-          )
-          .then((unsubscribe: () => void) => {
-            unsub = unsubscribe;
-            if (done) unsubscribe();
-          })
-          .catch((err: unknown) => finish(() => reject(err)));
-      });
-
-      return await withTxTimeout(`settle_trade:${input.tradeId}`, txPromise);
+      return await withTxTimeout(
+        `settle_trade:${input.tradeId}`,
+        this.sendUntilFinalized(extrinsic, 'settle_trade', signed.txHash),
+      );
     } catch (err: unknown) {
       // The reserved nonce may never be consumed (gap) — re-seed from the
       // node's accountNextIndex, which also counts our still-pooled tx.
@@ -1137,52 +1287,12 @@ class SpotSettlementService {
    */
   async isFillSettled(input: TradeSettlementInput): Promise<boolean | null> {
     try {
-      const isReady = await this.ensureReady();
-      if (!isReady || !this.api || !this.contract || !this.relayer) {
-        return null;
-      }
-      const message = this.contract.abi.messages.find(
-        (m) =>
-          normalizeMethodKey(m.identifier) ===
-          normalizeMethodKey('is_fill_settled'),
-      );
-      if (!message) return null;
-
-      const data = message.toU8a([
+      return await this.readFinalizedBoolean('is_fill_settled', () => [
         this.toSignedOrder(input.pair, input.makerOrder),
         this.toSignedOrder(input.pair, input.takerOrder),
         decimalToUnits(input.fillAmount, input.pair.baseDecimals).toString(),
         toSettlementPriceUnits(input.fillPrice, input.pair),
       ]);
-
-      const finalizedHash = await this.api.rpc.chain.getFinalizedHead();
-      const apiAt = await this.api.at(finalizedHash);
-      const exec = (await apiAt.call.contractsApi.call(
-        this.relayer.address,
-        this.contract.address,
-        0,
-        this.dryRunGasLimit(),
-        null,
-        data,
-      )) as unknown as {
-        result: {
-          isOk: boolean;
-          asOk: {
-            flags: { isRevert: boolean };
-            data: { toU8a(isBare?: boolean): Uint8Array };
-          };
-        };
-      };
-      if (!exec.result.isOk || exec.result.asOk.flags.isRevert) return null;
-
-      const returnType = message.returnType;
-      if (!returnType) return null;
-      const output = this.contract.abi.registry.createTypeUnsafe(
-        returnType.lookupName || returnType.type,
-        [exec.result.asOk.data.toU8a(true)],
-        { isPedantic: true },
-      );
-      return readContractBoolean(output as never);
     } catch (err: unknown) {
       log.warn(
         { err, tradeId: input.tradeId },
@@ -1190,6 +1300,81 @@ class SpotSettlementService {
       );
       return null;
     }
+  }
+
+  /**
+   * is_nonce_cancelled / is_nonce_used for (maker, nonce) at the FINALIZED
+   * head. Null when it cannot be determined.
+   */
+  private async readFinalizedNonceFlag(
+    label: 'is_nonce_cancelled' | 'is_nonce_used',
+    makerAddress: string,
+    nonceValue: string,
+  ): Promise<boolean | null> {
+    try {
+      return await this.readFinalizedBoolean(label, () => [
+        this.toUserAccountId(makerAddress),
+        nonceValue,
+      ]);
+    } catch (err: unknown) {
+      log.warn(
+        { err, makerAddress, nonce: nonceValue },
+        `[SpotSettlement] ${label} at finalized head unavailable`,
+      );
+      return null;
+    }
+  }
+
+  /**
+   * Reads a bool-returning contract message at the FINALIZED head
+   * (contractsApi.call on `api.at(finalizedHash)`), so a reorg cannot undo
+   * the answer. Returns null when it cannot be determined (service not
+   * ready, legacy contract without the message, revert); throws on RPC or
+   * decode failure.
+   */
+  private async readFinalizedBoolean(
+    label: string,
+    buildArgs: () => unknown[],
+  ): Promise<boolean | null> {
+    const isReady = await this.ensureReady();
+    if (!isReady || !this.api || !this.contract || !this.relayer) {
+      return null;
+    }
+    const message = this.contract.abi.messages.find(
+      (m) => normalizeMethodKey(m.identifier) === normalizeMethodKey(label),
+    );
+    if (!message) return null;
+
+    const data = message.toU8a(buildArgs());
+
+    const finalizedHash = await this.api.rpc.chain.getFinalizedHead();
+    const apiAt = await this.api.at(finalizedHash);
+    const exec = (await apiAt.call.contractsApi.call(
+      this.relayer.address,
+      this.contract.address,
+      0,
+      this.dryRunGasLimit(),
+      null,
+      data,
+    )) as unknown as {
+      result: {
+        isOk: boolean;
+        asOk: {
+          flags: { isRevert: boolean };
+          data: { toU8a(isBare?: boolean): Uint8Array };
+        };
+      };
+    };
+    if (!exec.result.isOk || exec.result.asOk.flags.isRevert) return null;
+
+    const returnType = message.returnType;
+    if (!returnType) return null;
+    const output = this.contract.abi.registry.createTypeUnsafe(
+      returnType.lookupName || returnType.type,
+      [exec.result.asOk.data.toU8a(true)],
+      { isPedantic: true },
+    );
+    return readContractBoolean(output as never);
   }
 
   /**
@@ -1279,6 +1464,7 @@ class SpotSettlementService {
             tradeId: input.tradeId,
             status: 'FAILED',
             error: 'Settlement service unavailable',
+            infrastructureFailure: true,
           };
         } catch (error) {
           if (error instanceof FillAlreadySettled) {
@@ -1308,6 +1494,18 @@ class SpotSettlementService {
               submission: error.submission,
             };
           }
+          if (error instanceof SettlementInfrastructureError) {
+            log.warn(
+              { err: error, tradeId: input.tradeId },
+              '[SpotSettlement] settle_trade not attempted: infrastructure unavailable',
+            );
+            return {
+              tradeId: input.tradeId,
+              status: 'FAILED',
+              error: error.message,
+              infrastructureFailure: true,
+            };
+          }
           log.error(
             { err: error, tradeId: input.tradeId },
             '[SpotSettlement] Failed to settle trade',
@@ -1325,10 +1523,22 @@ class SpotSettlementService {
     );
   }
 
+  /**
+   * Relayer-side cancel_order_for(maker, nonce). Idempotent and decided only
+   * from FINALIZED state:
+   *   - `CANCELLED`: our extrinsic finalized without a dispatch error;
+   *   - `ALREADY_CANCELLED`: the nonce is cancelled at the finalized head;
+   *   - throws OrderAlreadyFilledOnChainError (409) when it is fully filled;
+   *   - throws CancelOutcomeUnknownError when the extrinsic was broadcast but
+   *     its outcome is unknown (retrying later is safe);
+   *   - any other contract Err in the dry-run throws without broadcasting.
+   * Returns null when on-chain cancellation is unavailable.
+   */
   async cancelOrderFor(
     makerAddress: string,
     nonce: string,
-  ): Promise<string | null> {
+    hooks: CancelOrderHooks = {},
+  ): Promise<CancelOrderResult | null> {
     const isReady = await this.ensureReady();
     if (!isReady || !this.relayer) return null;
 
@@ -1351,7 +1561,7 @@ class SpotSettlementService {
       return null;
     }
 
-    const { gasRequired, result } = await queryMethod(
+    const { gasRequired, result, output } = await queryMethod(
       this.relayer.address,
       { gasLimit: this.dryRunGasLimit(), storageDepositLimit: null },
       maker,
@@ -1364,53 +1574,99 @@ class SpotSettlementService {
       );
     }
 
-    const relayerNonce = await this.nextNonce();
-    const cancelPromise = new Promise<string>((resolve, reject) => {
-      let unsub: (() => void) | undefined;
+    // Contract-level Err in the dry-run: never broadcast a call that reverts.
+    // The dry-run runs on the best block, so the two terminal variants are
+    // only trusted once the FINALIZED state confirms them.
+    const dryRunError = contractErrorVariant(output);
+    if (dryRunError) {
+      const variant = dryRunError.toLowerCase();
+      if (
+        variant === 'orderalreadycancelled' &&
+        (await this.readFinalizedNonceFlag(
+          'is_nonce_cancelled',
+          makerAddress,
+          nonceValue,
+        )) === true
+      ) {
+        return { status: 'ALREADY_CANCELLED' };
+      }
+      if (
+        variant === 'orderalreadyfilled' &&
+        (await this.readFinalizedNonceFlag(
+          'is_nonce_used',
+          makerAddress,
+          nonceValue,
+        )) === true
+      ) {
+        throw new OrderAlreadyFilledOnChainError(
+          `Order nonce ${nonceValue} of ${makerAddress} is already filled on-chain`,
+        );
+      }
+      throw new Error(
+        `[SpotSettlement] cancel_order_for dry-run reverted for ${makerAddress}:${nonceValue}: ${dryRunError}`,
+      );
+    }
 
-      txMethod(
+    const relayerNonce = await this.nextNonce();
+    let submission: SettlementSubmission | null = null;
+
+    try {
+      const extrinsic = txMethod(
         { gasLimit: this.txGasLimit(gasRequired), storageDepositLimit: null },
         maker,
         nonceValue,
-      )
-        .signAndSend(
-          this.relayer!,
-          { nonce: relayerNonce },
-          (txResult: {
-            status: { isInBlock: boolean; isFinalized: boolean };
-            dispatchError?: { toString(): string };
-            txHash: { toHex(): string };
-          }) => {
-            if (txResult.dispatchError) {
-              if (unsub) unsub();
-              reject(new Error(txResult.dispatchError.toString()));
-              return;
-            }
+      );
+      const signed = await this.signMortal(extrinsic, relayerNonce);
 
-            // Wait for finality — `isInBlock` only means included in a
-            // non-finalized block, which forks can revert. For operations
-            // that move user funds (settlements, cancels), the off-chain
-            // DB state must only update after the chain confirms finality.
-            if (txResult.status.isFinalized) {
-              const txHash = txResult.txHash.toHex();
-              if (unsub) unsub();
-              resolve(txHash);
-            }
-          },
-        )
-        .then((unsubscribe: () => void) => {
-          unsub = unsubscribe;
-        })
-        .catch(reject);
-    });
+      // If this throws nothing has been sent (fail closed).
+      if (hooks.onBeforeBroadcast) {
+        await hooks.onBeforeBroadcast(signed);
+      }
+      submission = signed;
 
-    return withTxTimeout(
-      `cancel_order_for:${makerAddress}:${nonce}`,
-      cancelPromise,
-    ).catch((error) => {
+      // Only finalized state is final — see sendUntilFinalized.
+      const txHash = await withTxTimeout(
+        `cancel_order_for:${makerAddress}:${nonce}`,
+        this.sendUntilFinalized(extrinsic, 'cancel_order_for', signed.txHash),
+      );
+      return { status: 'CANCELLED', txHash };
+    } catch (err: unknown) {
+      // The reserved nonce may never be consumed (gap) — re-seed from chain.
       this.invalidateNonce();
-      throw error;
-    });
+      if (!submission) throw err;
+
+      // Broadcast: whatever happened to OUR extrinsic, a nonce cancelled at
+      // the finalized head is the outcome the caller asked for (an earlier
+      // copy or the maker's own cancel_order landed first).
+      if (
+        (await this.readFinalizedNonceFlag(
+          'is_nonce_cancelled',
+          makerAddress,
+          nonceValue,
+        )) === true
+      ) {
+        return { status: 'ALREADY_CANCELLED' };
+      }
+      if (err instanceof DefinitiveSettlementFailure) {
+        if (
+          (await this.readFinalizedNonceFlag(
+            'is_nonce_used',
+            makerAddress,
+            nonceValue,
+          )) === true
+        ) {
+          throw new OrderAlreadyFilledOnChainError(
+            `Order nonce ${nonceValue} of ${makerAddress} is already filled on-chain`,
+          );
+        }
+        throw err;
+      }
+      // It may still land within its mortal era: not a failure, not a success.
+      throw new CancelOutcomeUnknownError(
+        err instanceof Error ? err.message : 'Unknown cancellation outcome',
+        submission,
+      );
+    }
   }
 }
 

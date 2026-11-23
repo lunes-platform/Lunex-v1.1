@@ -258,7 +258,7 @@ Mensagens/ações centrais:
 
 ## Rollout and Migration
 
-- Padronizar env vars de bundle/hash oficial do contrato.
+- Padronizar env vars de bundle/hash oficial do contrato: o bundle fica em `spot-api/abis/AsymmetricPair.contract` (dentro da imagem da API); `ASYMMETRIC_CONTRACT_BUNDLE_PATH` é opcional e, em produção, deve apontar para um arquivo dentro de `abis/`.
 - Se necessário, criar migration para guardar metadados adicionais que faltem ao fluxo.
 - Manter backward compatibility apenas quando não comprometer segurança; payloads legados inseguros não devem ser preservados por conveniência.
 

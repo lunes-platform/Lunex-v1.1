@@ -5,7 +5,6 @@ import { z } from 'zod';
 import {
   getSignedAuthInput,
   verifyWalletActionSignature,
-  verifyWalletReadSignature,
 } from '../middleware/auth';
 import {
   readAuthSchema,

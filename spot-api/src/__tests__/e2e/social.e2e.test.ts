@@ -1,6 +1,6 @@
 import request from 'supertest';
 import app from './testApp';
-import { buildSignedBody, buildSignedQuery } from './authTestUtils';
+import { buildSignedBody, buildSignedReadHeaders } from './authTestUtils';
 
 jest.mock('../../middleware/auth', () => ({
   ...jest.requireActual('../../middleware/auth'),
@@ -176,7 +176,8 @@ describe('Social API E2E', () => {
     it('should return 200 with signed address query', async () => {
       const res = await request(app)
         .get('/api/v1/social/following')
-        .query(buildSignedQuery('address', 'test-addr-123'));
+        .query({ address: 'test-addr-123' })
+        .set(buildSignedReadHeaders());
 
       expect(res.status).toBe(200);
       expect(res.body).toHaveProperty('leaders');

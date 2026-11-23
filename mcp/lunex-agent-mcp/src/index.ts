@@ -1632,11 +1632,12 @@ const toolDefinitions = [
         newMaxCapacity: {
           type: 'string',
           description:
-            'New maximum volume capacity in plancks (string to avoid precision loss).',
+            'New maximum volume capacity in human token units as a decimal string (e.g. "10000.5"), not plancks: the API scales it by 1e12.',
         },
         newFeeTargetBps: {
           type: 'number',
-          description: 'New fee in basis points (e.g. 30 = 0.30%).',
+          description:
+            'New fee in basis points, integer 0–1000 (e.g. 30 = 0.30%).',
         },
         apiKey: {
           type: 'string',
@@ -1711,7 +1712,8 @@ const toolDefinitions = [
         },
         buyK: {
           type: 'string',
-          description: 'Base buy-side liquidity in plancks.',
+          description:
+            'Base buy-side liquidity in human token units as a decimal string (e.g. "1000"), not plancks: the API scales it by 1e12.',
         },
         buyGamma: {
           type: 'number',
@@ -1719,7 +1721,8 @@ const toolDefinitions = [
         },
         buyMaxCapacity: {
           type: 'string',
-          description: 'Buy-side maximum capacity in plancks.',
+          description:
+            'Buy-side maximum capacity in human token units as a decimal string, not plancks.',
         },
         buyFeeTargetBps: {
           type: 'number',
@@ -1731,7 +1734,8 @@ const toolDefinitions = [
         },
         sellMaxCapacity: {
           type: 'string',
-          description: 'Sell-side maximum capacity in plancks.',
+          description:
+            'Sell-side maximum capacity in human token units as a decimal string, not plancks.',
         },
         sellFeeTargetBps: {
           type: 'number',
@@ -3491,8 +3495,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const newFeeTargetBps = getOptionalInteger(
         args,
         'newFeeTargetBps',
-        1,
-        10000,
+        0,
+        1000,
       );
 
       const data = await requestJson(
@@ -3573,7 +3577,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
           method: 'POST',
           body: JSON.stringify({
             pairAddress,
-            isAutoRebalance: args.isAutoRebalance ?? true,
+            isAutoRebalance:
+              args.isAutoRebalance === undefined
+                ? true
+                : getRequiredBoolean(args, 'isAutoRebalance'),
             buyK,
             buyGamma,
             buyMaxCapacity,

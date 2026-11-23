@@ -3,7 +3,7 @@ import app from './testApp';
 import {
   ADMIN_AUTH_HEADER,
   buildSignedBody,
-  buildSignedQuery,
+  buildSignedReadHeaders,
 } from './authTestUtils';
 
 jest.mock('../../services/marginService', () => ({
@@ -87,7 +87,8 @@ describe('Margin API E2E', () => {
     it('should return 200 with valid address', async () => {
       const res = await request(app)
         .get('/api/v1/margin')
-        .query(buildSignedQuery('address', '5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY'));
+        .query({ address: '5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY' })
+        .set(buildSignedReadHeaders());
 
       expect(res.status).toBe(200);
       expect(res.body).toHaveProperty('account');

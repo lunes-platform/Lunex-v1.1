@@ -29,7 +29,8 @@ const validProd = {
     relayerSeed: 'real seed injected by secret manager',
     spotContractAddress: '5Spot',
     spotContractMetadataPath: './abis/SpotSettlement.json',
-    nativeTokenAddress: '5Native',
+    // Zero AccountId: the only native sentinel spot_settlement accepts.
+    nativeTokenAddress: '5C4hrfjw9DjXZTzV3MwzrrAr9P1MJhSrvWGWqi1eSuyUpnhM',
     factoryContractAddress: '5Factory',
   },
   bridge: { adminSeed: 'real bridge seed injected by secret manager' },

@@ -7,6 +7,8 @@
     "dev": "ts-node src/index.ts",
     "build": "tsc",
     "start": "node dist/index.js",
+    "listing:relayer": "ts-node src/workers/listing-relayer.ts",
+    "listing:relayer:start": "node dist/workers/listing-relayer.js",
     "lint": "eslint \"src/**/*.ts\"",
     "lint:fix": "eslint \"src/**/*.ts\" --fix",
     "format:check": "prettier --check \"src/**/*.ts\" \"prisma/**/*.ts\"",

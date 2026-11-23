@@ -961,7 +961,8 @@ model TokenListing {
   listingFee       Decimal       @db.Decimal(36, 18)
   lunesLiquidity   Decimal       @db.Decimal(36, 18)
   tokenLiquidity   Decimal       @db.Decimal(36, 18)
-  lpAmount         Decimal       @default(0) @db.Decimal(36, 18)
+  // Raw on-chain LP base units (u128, up to 39 integer digits).
+  lpAmount         Decimal       @default(0) @db.Decimal(57, 18)
   onChainListingId Int?
   txHash           String?
   logoURI          String?
@@ -982,7 +983,8 @@ model LiquidityLock {
   ownerAddress   String
   pairAddress    String
   lpTokenAddress String
-  lpAmount       Decimal     @db.Decimal(36, 18)
+  // Raw on-chain LP base units (u128, up to 39 integer digits).
+  lpAmount       Decimal     @db.Decimal(57, 18)
   lunesLocked    Decimal     @db.Decimal(36, 18)
   tokenLocked    Decimal     @db.Decimal(36, 18)
   tier           ListingTier

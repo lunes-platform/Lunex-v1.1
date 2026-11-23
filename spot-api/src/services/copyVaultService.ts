@@ -22,8 +22,6 @@
  * the unique `txHash` columns on CopyVaultDeposit / CopyVaultWithdrawal.
  */
 
-import fs from 'fs';
-import path from 'path';
 import { ApiPromise, WsProvider } from '@polkadot/api';
 import { decodeAddress, encodeAddress } from '@polkadot/util-crypto';
 import { compactAddLength, hexToU8a, u8aToHex } from '@polkadot/util';
@@ -31,6 +29,7 @@ import { Decimal } from '@prisma/client/runtime/library';
 import { config } from '../config';
 import { ApiError } from '../middleware/errors';
 import { log } from '../utils/logger';
+import { readContractMetadata } from '../utils/contractMetadata';
 
 // ─── Constants ──────────────────────────────────────────────────
 
@@ -39,7 +38,7 @@ const PLANCKS_PER_UNIT = new Decimal('100000000');
 
 /**
  * ink! message selectors (blake2b("deposit"/"withdraw")[0..4]); stable across
- * contract versions — see lunes-dex-main/src/abis/CopyVault.json.
+ * contract versions — see spot-api/abis/CopyVault.json.
  */
 export const COPY_VAULT_SELECTORS = {
   deposit: '0x2d10c9bd',
@@ -483,21 +482,10 @@ export function createPolkadotVaultContractInspector(
   };
 }
 
-const COPY_VAULT_ABI_PATH = path.resolve(
-  __dirname,
-  '..',
-  '..',
-  '..',
-  'lunes-dex-main',
-  'src',
-  'abis',
-  'CopyVault.json',
-);
-
-/** Code hash of the audited CopyVault build shipped with the frontend ABI. */
+/** Code hash of the audited CopyVault build shipped in spot-api/abis. */
 function loadExpectedCodeHash(): string {
   try {
-    const abi = JSON.parse(fs.readFileSync(COPY_VAULT_ABI_PATH, 'utf8')) as {
+    const abi = readContractMetadata('CopyVault') as {
       source?: { hash?: string };
     };
     const hash = abi.source?.hash;

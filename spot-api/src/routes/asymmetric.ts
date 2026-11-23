@@ -1,12 +1,9 @@
-import fs from 'fs';
-import path from 'path';
 import { NextFunction, Request, Response, Router } from 'express';
 import { z } from 'zod';
 import { agentAuth } from '../middleware/agentAuth';
 import {
   getSignedAuthInput,
   verifyWalletActionSignature,
-  verifyWalletReadSignature,
 } from '../middleware/auth';
 import {
   readAuthSchema,
@@ -19,22 +16,17 @@ import {
 } from '../services/asymmetricService';
 import { rebalancerService } from '../services/rebalancerService';
 import { verifyAsymmetricContract } from '../services/asymmetricContractVerifier';
+import {
+  AsymmetricBundleError,
+  readAsymmetricBundle,
+} from '../utils/contractMetadata';
 import { log } from '../utils/logger';
+import { isSameAccount } from '../utils/validation';
 
 // Expected code hash of the official AsymmetricPair contract.
 // Set via env var ASYMMETRIC_PAIR_CODE_HASH after first compilation.
 // If empty, validation is skipped (dev mode).
 const EXPECTED_CODE_HASH = process.env.ASYMMETRIC_PAIR_CODE_HASH ?? '';
-
-// Path to the compiled .contract bundle (wasm + metadata).
-// Supports env var override for production deployments.
-// Default: workspace target (cargo contract build output)
-const CONTRACT_BUNDLE_PATH =
-  process.env.ASYMMETRIC_CONTRACT_BUNDLE_PATH ??
-  path.resolve(
-    __dirname,
-    '../../../target/ink/asymmetric_pair/asymmetric_pair.contract',
-  );
 
 const router = Router();
 
@@ -62,19 +54,43 @@ const StrategyLogsReadSchema = StrategyReadSchema.extend({
   limit: z.coerce.number().int().min(1).max(200).optional(),
 });
 
+// Real booleans or the exact strings 'true' / 'false' only. z.coerce.boolean()
+// is Boolean(value), which reads the string "false" as true.
+const StrictBooleanSchema = z.preprocess(
+  (value) => (value === 'true' ? true : value === 'false' ? false : value),
+  z.boolean(),
+);
+
+// Amounts are human token units as a plain decimal string (up to 12
+// decimals); the backend scales them by 1e12 before going on-chain. The
+// integer part is capped below MAX_HUMAN_AMOUNT so a planck-denominated value
+// is rejected instead of being scaled a second time.
+const MAX_HUMAN_AMOUNT = 1_000_000_000;
+const HUMAN_AMOUNT_PATTERN = /^(0|[1-9]\d{0,8})(\.\d{1,12})?$/;
+const HumanAmountSchema = z
+  .string()
+  .regex(
+    HUMAN_AMOUNT_PATTERN,
+    `Expected a decimal string in token units (not plancks), below ${MAX_HUMAN_AMOUNT} with up to 12 decimals`,
+  )
+  .refine((value) => /[1-9]/.test(value), 'Must be greater than zero');
+
 const CreateStrategySchema = z.object({
   userAddress: z.string().min(8).max(128),
   pairAddress: z.string().min(8).max(128),
-  isAutoRebalance: z.coerce.boolean().optional().default(true),
-  buyK: z.string().min(1),
+  isAutoRebalance: StrictBooleanSchema.optional().default(true),
+  buyK: HumanAmountSchema,
   buyGamma: z.coerce.number().int().min(1).max(5),
-  buyMaxCapacity: z.string().min(1),
+  buyMaxCapacity: HumanAmountSchema,
   buyFeeTargetBps: z.coerce.number().int().min(0).max(1000).optional(),
   sellGamma: z.coerce.number().int().min(1).max(5),
-  sellMaxCapacity: z.string().min(1),
+  sellMaxCapacity: HumanAmountSchema,
   sellFeeTargetBps: z.coerce.number().int().min(0).max(1000).optional(),
   sellProfitTargetBps: z.coerce.number().int().min(0).max(100_000).optional(),
-  leverageL: z.string().min(1).optional(),
+  leverageL: z
+    .string()
+    .regex(/^\d+(\.\d+)?$/, 'Expected a non-negative decimal string')
+    .optional(),
   allocationC: z.coerce.number().min(0).max(1).optional(),
 });
 
@@ -83,9 +99,9 @@ const CreateStrategySignedSchema = CreateStrategySchema.merge(
 );
 
 const UpdateCurveFieldsSchema = z.object({
-  isBuySide: z.coerce.boolean(),
+  isBuySide: StrictBooleanSchema,
   newGamma: z.coerce.number().int().min(1).max(5).optional(),
-  newMaxCapacity: z.string().min(1).optional(),
+  newMaxCapacity: HumanAmountSchema.optional(),
   newFeeTargetBps: z.coerce.number().int().min(0).max(1000).optional(),
 });
 
@@ -104,8 +120,12 @@ const UpdateCurveSignedSchema = UpdateCurveFieldsSchema.extend({
 const ToggleAutoSchema = z
   .object({
     userAddress: z.string().min(8).max(128),
-    enable: z.coerce.boolean(),
+    enable: StrictBooleanSchema,
   })
+  .merge(SignedWalletActionSchema);
+
+const ReactivateSchema = z
+  .object({ userAddress: z.string().min(8).max(128) })
   .merge(SignedWalletActionSchema);
 
 const AgentCreateStrategySchema = CreateStrategySchema.omit({
@@ -149,9 +169,25 @@ function mapAsymmetricError(err: unknown, res: Response): boolean {
     message === 'Active strategy already exists for this pair' ||
     message === 'Strategy already linked to another agent' ||
     message === 'Pair address does not match the registered strategy' ||
-    message === 'Relayer is not delegated as manager on this AsymmetricPair'
+    message === 'Relayer is not delegated as manager on this AsymmetricPair' ||
+    message === 'Strategy is not suspended'
   ) {
     send(res, { error: message }, 409);
+    return true;
+  }
+
+  // The dry-run showed the contract would return Err: nothing was sent.
+  const rejection = err as { code?: unknown; contractError?: unknown } | null;
+  if (rejection?.code === 'ASYMMETRIC_CONTRACT_REJECTED') {
+    send(
+      res,
+      {
+        error: message,
+        code: 'ASYMMETRIC_CONTRACT_REJECTED',
+        contractError: String(rejection.contractError ?? 'Reverted'),
+      },
+      409,
+    );
     return true;
   }
 
@@ -189,7 +225,7 @@ async function validateOfficialAsymmetricContract(
     rpcUrl: process.env.LUNES_WS_URL ?? 'ws://127.0.0.1:9944',
     expectedCodeHash: EXPECTED_CODE_HASH,
     requireCodeHash: process.env.NODE_ENV === 'production',
-    loadAbi: () => JSON.parse(fs.readFileSync(CONTRACT_BUNDLE_PATH, 'utf-8')),
+    loadAbi: () => readAsymmetricBundle(),
   });
   if (!verification.ok) {
     send(res, { error: verification.error }, verification.status);
@@ -241,8 +277,11 @@ async function buildCanonicalStatusResponse(strategyId: string) {
     }
   }
 
+  // Same account whatever SS58 prefix each side was encoded with.
   const delegatedToRelayer = Boolean(
-    managerAddress && relayerAddress && managerAddress === relayerAddress,
+    managerAddress &&
+    relayerAddress &&
+    isSameAccount(managerAddress, relayerAddress),
   );
   const liveAvailable = Boolean(buyCurve && sellCurve);
   const liveState: StrategyLiveStateOutput = {
@@ -268,12 +307,13 @@ async function buildCanonicalStatusResponse(strategyId: string) {
 router.get(
   '/contract-bundle',
   handleAsync(async (_req, res) => {
-    if (!fs.existsSync(CONTRACT_BUNDLE_PATH)) {
+    let bundle: Record<string, unknown>;
+    try {
+      bundle = readAsymmetricBundle();
+    } catch (err) {
+      if (!(err instanceof AsymmetricBundleError)) throw err;
       // Never expose server filesystem layout to clients (BE-18).
-      log.warn(
-        { path: CONTRACT_BUNDLE_PATH },
-        '[Asymmetric] contract bundle missing — build with cargo contract build --release',
-      );
+      log.warn({ reason: err.message }, '[Asymmetric] contract bundle unavailable');
       return send(
         res,
         {
@@ -283,7 +323,6 @@ router.get(
         503,
       );
     }
-    const bundle = JSON.parse(fs.readFileSync(CONTRACT_BUNDLE_PATH, 'utf-8'));
     return send(res, bundle);
   }),
 );
@@ -444,6 +483,37 @@ router.patch(
       req.params.id,
       parsed.data.userAddress,
       parsed.data.enable,
+    );
+
+    return send(res, strategy);
+  }),
+);
+
+router.post(
+  '/strategies/:id/reactivate',
+  handleAsync(async (req, res) => {
+    const parsed = ReactivateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return send(
+        res,
+        { error: 'Validation failed', details: parsed.error.issues },
+        400,
+      );
+    }
+
+    const auth = await verifyWalletActionSignature({
+      action: 'asymmetric.strategy.reactivate',
+      address: parsed.data.userAddress,
+      nonce: parsed.data.nonce,
+      timestamp: parsed.data.timestamp,
+      signature: parsed.data.signature,
+      fields: { strategyId: req.params.id },
+    });
+    if (!auth.ok) return send(res, { error: auth.error }, 401);
+
+    const strategy = await asymmetricService.reactivateStrategy(
+      req.params.id,
+      parsed.data.userAddress,
     );
 
     return send(res, strategy);

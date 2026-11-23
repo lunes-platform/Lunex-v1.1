@@ -4,7 +4,7 @@
  * Simulates and compares three liquidity sources to find the optimal
  * execution path for a given trade:
  *
- *   1. AMM V1 (Uniswap V2 model)  — Pair.reserveX / reserveY via DB
+ *   1. AMM V1 (Uniswap V2 model)  — not quoted yet (no pool reserve source)
  *   2. Orderbook                  — in-memory best bid/ask spread
  *   3. Asymmetric Pool (V2)       — parametric curve y = k·(1-x/x₀)^γ - t·x
  *
@@ -18,7 +18,10 @@
  *   const exec  = await routerService.executeViaRouter({ ... })
  */
 
+import { Decimal } from '@prisma/client/runtime/library';
 import prisma from '../db';
+import { ApiError } from '../middleware/errors';
+import { log } from '../utils/logger';
 import { orderbookManager } from '../utils/orderbook';
 import { rebalancerService } from './rebalancerService';
 import { settlementService } from './settlementService';
@@ -49,32 +52,6 @@ export interface SmartQuote {
   bestEffectivePrice: number;
   routes: RouteQuote[];
   computedAt: string;
-}
-
-// ─── AMM V1 Math (Uniswap V2 x*y=k) ─────────────────────────────
-
-/**
- * Compute amountOut using the Uniswap V2 formula with 0.3% fee.
- *   amountOut = (amountIn * 997 * reserveOut) / (reserveIn * 1000 + amountIn * 997)
- */
-function ammV1AmountOut(
-  amountIn: number,
-  reserveIn: number,
-  reserveOut: number,
-): number {
-  if (reserveIn <= 0 || reserveOut <= 0) return 0;
-  const amountInWithFee = amountIn * 997;
-  const numerator = amountInWithFee * reserveOut;
-  const denominator = reserveIn * 1000 + amountInWithFee;
-  return denominator > 0 ? numerator / denominator : 0;
-}
-
-/**
- * Price impact in BPS for a Uniswap V2 swap.
- */
-function ammPriceImpactBps(amountIn: number, reserveIn: number): number {
-  if (reserveIn <= 0) return 10_000;
-  return Math.round((amountIn / (reserveIn + amountIn)) * 10_000);
 }
 
 // ─── Asymmetric Pool Math ─────────────────────────────────────────
@@ -266,7 +243,61 @@ function assertFreshOrderbookExecution(params: {
     );
   }
 
-  return depthQuote;
+  return { ...depthQuote, book };
+}
+
+// Float tolerance of the output pre-checks above, applied to the exact bound.
+const OUTPUT_TOLERANCE = new Decimal('1e-9');
+const ExactDecimal = Decimal.clone({ precision: 80 });
+
+/**
+ * Exact terms of the ORDERBOOK swap on the current book: the base amount to
+ * trade (BUY: what `amountIn` quote buys, floored to the base token units)
+ * and the marginal (worst) price level the sweep touches. Null when the book
+ * cannot take the whole `amountIn`.
+ */
+function orderbookExecutionTerms(params: {
+  book: {
+    getSnapshot: (depth?: number) => {
+      bids: Array<{ price: number; amount: number }>;
+      asks: Array<{ price: number; amount: number }>;
+    };
+  };
+  side: 'BUY' | 'SELL';
+  amountIn: number;
+  baseDecimals: number;
+}): { baseAmount: Decimal; marginalPrice: Decimal } | null {
+  const snapshot = params.book.getSnapshot(200);
+  // BUY spends quote for base, SELL spends base for quote.
+  let remainingIn = new ExactDecimal(params.amountIn.toString());
+  let baseAmount = new ExactDecimal(0);
+  let marginalPrice: Decimal | null = null;
+
+  for (const level of params.side === 'BUY' ? snapshot.asks : snapshot.bids) {
+    if (remainingIn.lte(0)) break;
+    if (level.price <= 0 || level.amount <= 0) continue;
+
+    const price = new ExactDecimal(level.price.toString());
+    const fill = ExactDecimal.min(
+      level.amount.toString(),
+      params.side === 'BUY'
+        ? remainingIn
+            .div(price)
+            .toDecimalPlaces(params.baseDecimals, Decimal.ROUND_DOWN)
+        : remainingIn,
+    );
+    if (fill.lte(0)) break;
+
+    baseAmount = baseAmount.plus(fill);
+    remainingIn = remainingIn.minus(
+      params.side === 'BUY' ? fill.mul(price) : fill,
+    );
+    marginalPrice = price;
+  }
+
+  if (!marginalPrice || baseAmount.lte(0)) return null;
+  if (params.side === 'SELL' && remainingIn.gt(0)) return null;
+  return { baseAmount, marginalPrice };
 }
 
 // ─── Router Service ───────────────────────────────────────────────
@@ -293,34 +324,21 @@ export const routerService = {
     if (!pair) throw new Error(`Pair ${pairSymbol} not found`);
 
     // ── 2. AMM V1 Quote ──────────────────────────────────────────
-    {
-      const pairAny = pair as any;
-      const reserveBase = parseFloat(pairAny.reserveBase?.toString() || '0');
-      const reserveQuote = parseFloat(pairAny.reserveQuote?.toString() || '0');
-
-      const reserveIn = side === 'BUY' ? reserveQuote : reserveBase;
-      const reserveOut = side === 'BUY' ? reserveBase : reserveQuote;
-
-      const ammOut = ammV1AmountOut(amountIn, reserveIn, reserveOut);
-      const impactBps = ammPriceImpactBps(amountIn, reserveIn);
-      const available = ammOut > 0 && impactBps < 5_000; // bail if impact >50%
-
-      routes.push({
-        source: 'AMM_V1',
-        amountIn,
-        amountOut: ammOut,
-        effectivePrice: ammOut > 0 ? amountIn / ammOut : 0,
-        priceImpactBps: impactBps,
-        feeBps: 30, // 0.3%
-        txCostEstimate: 'LOW',
-        available,
-        unavailableReason: !available
-          ? ammOut <= 0
-            ? 'NO_LIQUIDITY'
-            : 'PRICE_IMPACT_TOO_HIGH'
-          : undefined,
-      });
-    }
+    // The Pair model stores no pool reserves and the backend has no on-chain
+    // reader for them (Pair.get_reserves), so this route cannot be priced.
+    // Report it as explicitly unavailable instead of a quote computed from
+    // fields that do not exist.
+    routes.push({
+      source: 'AMM_V1',
+      amountIn,
+      amountOut: 0,
+      effectivePrice: 0,
+      priceImpactBps: 0,
+      feeBps: 30, // 0.3%
+      txCostEstimate: 'LOW',
+      available: false,
+      unavailableReason: 'AMM_QUOTE_NOT_IMPLEMENTED',
+    });
 
     // ── 3. Orderbook Quote ────────────────────────────────────────
     {
@@ -448,7 +466,8 @@ export const routerService = {
   /**
    * Execute a swap routed through the best available source.
    *
-   * For AMM_V1 / ORDERBOOK: delegates to orderService (existing path).
+   * For ORDERBOOK: delegates to orderService (ledger mode only).
+   * For AMM_V1: no backend executor exists; the route is rejected.
    * For ASYMMETRIC: calls the on-chain contract via rebalancerService pattern.
    *
    * Returns the quote used and the execution result metadata.
@@ -508,6 +527,28 @@ export const routerService = {
         );
       }
 
+      // amountOutMin and the slippage-protected minimum bound the TOTAL output.
+      // The order is a fill-or-kill LIMIT at the marginal price of the current
+      // sweep, and the matching engine checks the total quote (SELL: at least
+      // the minimum out, BUY: at most amountIn) before any trade is written,
+      // so a swap that cannot meet the minimum executes nothing. Checking the
+      // output after a MARKET order had executed could only report a swap
+      // that already moved funds as failed.
+      const requiredAmountOut = Math.max(amountOutMin, minAmountOut);
+      if (!(requiredAmountOut > 0)) {
+        throw new Error(
+          'ORDERBOOK router execution requires a positive minimum output',
+        );
+      }
+      const minRequiredOut = new Decimal(requiredAmountOut.toString()).minus(
+        OUTPUT_TOLERANCE,
+      );
+      const pair = await prisma.pair.findUnique({
+        where: { symbol: pairSymbol },
+        select: { baseDecimals: true },
+      });
+      if (!pair) throw new Error(`Pair ${pairSymbol} not found`);
+
       const freshOrderbookQuote = assertFreshOrderbookExecution({
         pairSymbol,
         side,
@@ -516,22 +557,49 @@ export const routerService = {
         slippageProtectedMinAmountOut: minAmountOut,
         maxSlippageBps,
       });
-      const orderAmount =
-        side === 'BUY' ? freshOrderbookQuote.amountOut : amountIn;
-
-      // Delegate to existing orderService (MARKET order)
-      const { orderService } = await import('./orderService');
-      const order = await orderService.createOrder({
-        pairSymbol,
+      const terms = orderbookExecutionTerms({
+        book: freshOrderbookQuote.book,
         side,
-        type: 'MARKET',
-        amount: orderAmount.toString(),
-        makerAddress,
-        nonce,
-        timestamp: Date.now(),
-        signature: agentId ? `agent:${agentId}` : `manual:${makerAddress}`,
-        timeInForce: 'IOC',
+        amountIn,
+        baseDecimals: pair.baseDecimals,
       });
+      if (!terms) {
+        throw new Error(
+          'Current orderbook liquidity unavailable: INSUFFICIENT_DEPTH',
+        );
+      }
+      if (side === 'BUY' && terms.baseAmount.lt(minRequiredOut)) {
+        throw new ApiError(
+          409,
+          'SWAP_NOT_EXECUTED',
+          `ORDERBOOK swap was not executed: ${amountIn} buys ${terms.baseAmount.toFixed()} base in token units, below the minimum output ${requiredAmountOut}`,
+        );
+      }
+      const orderAmount = terms.baseAmount.toFixed();
+      const limitPrice = terms.marginalPrice.toFixed();
+
+      // Delegate to existing orderService (LIMIT fill-or-kill order)
+      const { orderService } = await import('./orderService');
+      const order = await orderService.createOrder(
+        {
+          pairSymbol,
+          side,
+          type: 'LIMIT',
+          price: limitPrice,
+          amount: orderAmount,
+          makerAddress,
+          nonce,
+          timestamp: Date.now(),
+          signature: agentId ? `agent:${agentId}` : `manual:${makerAddress}`,
+          timeInForce: 'FOK',
+        },
+        {
+          takerQuoteBound:
+            side === 'BUY'
+              ? { maxQuoteIn: new Decimal(amountIn.toString()) }
+              : { minQuoteOut: minRequiredOut },
+        },
+      );
 
       const fills = order?.id
         ? await prisma.trade.findMany({
@@ -539,6 +607,14 @@ export const routerService = {
             select: { amount: true, quoteAmount: true },
           })
         : [];
+      if (fills.length === 0) {
+        throw new ApiError(
+          409,
+          'SWAP_NOT_EXECUTED',
+          `ORDERBOOK swap was not executed: the book can no longer fill ${orderAmount} at limit price ${limitPrice} (minimum output ${requiredAmountOut}); no fills were recorded`,
+        );
+      }
+
       const actualAmountOut = fills.reduce((sum, trade) => {
         if (side === 'BUY') {
           return sum + parseFloat(trade.amount.toString());
@@ -546,15 +622,20 @@ export const routerService = {
         return sum + parseFloat(trade.quoteAmount.toString());
       }, 0);
 
-      if (amountOutMin > 0 && actualAmountOut + 1e-9 < amountOutMin) {
-        throw new Error(
-          `Executed output ${actualAmountOut} is below requested amountOutMin ${amountOutMin}`,
-        );
-      }
-
-      if (actualAmountOut + 1e-9 < minAmountOut) {
-        throw new Error(
-          `Executed output ${actualAmountOut} is below slippage-protected minimum ${minAmountOut}`,
+      // Unreachable while the matching engine honours the limit price and the
+      // taker quote bound. The trades are final here, so report the execution
+      // instead of failing a swap that already happened.
+      if (actualAmountOut + 1e-9 < requiredAmountOut) {
+        log.error(
+          {
+            orderId: order?.id,
+            pairSymbol,
+            side,
+            limitPrice,
+            actualAmountOut,
+            requiredAmountOut,
+          },
+          '[Router] ORDERBOOK execution filled below the minimum output',
         );
       }
 

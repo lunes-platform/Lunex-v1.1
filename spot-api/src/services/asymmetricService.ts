@@ -153,13 +153,21 @@ export function isProfitableToRebalance(
   return pendingAmount >= gasEstimateLunes * GAS_MULTIPLIER_THRESHOLD;
 }
 
+// COOLING_DOWN only holds while the cooldown window is open: a row left in
+// that state after the window closed (or parked there by dust) is ACTIVE.
+function effectiveStatus(s: any): AsymmetricStrategyStatus {
+  if (s.status === 'COOLING_DOWN' && !isCoolingDown(s.lastRebalancedAt))
+    return 'ACTIVE';
+  return s.status;
+}
+
 function formatStrategy(s: any): StrategyStatusOutput {
   return {
     id: s.id,
     userAddress: s.userAddress,
     pairAddress: s.pairAddress,
     agentId: s.agentId ?? null,
-    status: s.status,
+    status: effectiveStatus(s),
     isAutoRebalance: s.isAutoRebalance,
     pendingRebalanceAmount: s.pendingAmount.toString(),
     lastRebalancedAt: s.lastRebalancedAt,
@@ -195,6 +203,8 @@ function normalizeAuditStatus(status: string) {
   const normalized = status.trim().toUpperCase();
   if (normalized.includes('FAIL')) return 'FAILED';
   if (normalized.includes('SKIP')) return 'SKIPPED';
+  // Persisted config changed, nothing was proven on-chain.
+  if (normalized === 'CONFIG_ONLY') return 'CONFIG_ONLY';
   return 'SUCCESS';
 }
 
@@ -298,38 +308,60 @@ export const asymmetricService = {
     if (new Decimal(input.buyK).lte(0))
       throw new Error('buyK must be positive');
 
-    // One account per pair whatever encoding each row was stored in (M-09):
-    // rows are scoped by pair, so the account match runs in memory.
+    // One strategy per account + contract whatever encoding each row was
+    // stored in (M-09): rows are scoped by every encoding of the pair, and
+    // the account match runs on bytes, in memory.
     const pairStrategies = await prisma.asymmetricStrategy.findMany({
-      where: {
-        pairAddress: input.pairAddress,
-        status: { not: 'SUSPENDED_ERROR' },
-      },
-      select: { userAddress: true },
+      where: { pairAddress: accountAddressFilter(input.pairAddress) },
+      orderBy: { createdAt: 'desc' },
     });
-    if (
-      pairStrategies.some((row) =>
-        isSameAccount(row.userAddress, input.userAddress),
-      )
-    )
+    const accountStrategies = pairStrategies.filter((row) =>
+      isSameAccount(row.userAddress, input.userAddress),
+    );
+    if (accountStrategies.some((row) => row.status !== 'SUSPENDED_ERROR'))
       throw new Error('Active strategy already exists for this pair');
+
+    const config = {
+      isAutoRebalance: input.isAutoRebalance ?? true,
+      buyK: new Decimal(input.buyK),
+      buyGamma: input.buyGamma,
+      buyMaxCapacity: new Decimal(input.buyMaxCapacity),
+      buyFeeTargetBps: input.buyFeeTargetBps ?? 30,
+      sellGamma: input.sellGamma,
+      sellMaxCapacity: new Decimal(input.sellMaxCapacity),
+      sellFeeTargetBps: input.sellFeeTargetBps ?? 30,
+      sellProfitTargetBps: input.sellProfitTargetBps ?? 500,
+      leverageL: new Decimal(input.leverageL ?? '0'),
+      allocationC: new Decimal(input.allocationC ?? 0.5),
+    };
+
+    // Registering again after a suspension takes over the suspended row
+    // (latest one) instead of piling up rows for the same account + contract.
+    // It restarts as a fresh registration would: a wallet re-registration
+    // drops the previous agent link, exactly like the new row it replaces.
+    const suspended = accountStrategies[0];
+    if (suspended) {
+      const reused = await prisma.asymmetricStrategy.update({
+        where: { id: suspended.id },
+        data: {
+          ...config,
+          agentId: input.agentId ?? null,
+          status: 'ACTIVE',
+          retryCount: 0,
+          lastError: null,
+          pendingAmount: new Decimal(0),
+          lastRebalancedAt: null,
+        },
+      });
+      return formatStrategy(reused);
+    }
 
     const strategy = await prisma.asymmetricStrategy.create({
       data: {
         userAddress: input.userAddress,
         pairAddress: input.pairAddress,
         agentId: input.agentId ?? null,
-        isAutoRebalance: input.isAutoRebalance ?? true,
-        buyK: new Decimal(input.buyK),
-        buyGamma: input.buyGamma,
-        buyMaxCapacity: new Decimal(input.buyMaxCapacity),
-        buyFeeTargetBps: input.buyFeeTargetBps ?? 30,
-        sellGamma: input.sellGamma,
-        sellMaxCapacity: new Decimal(input.sellMaxCapacity),
-        sellFeeTargetBps: input.sellFeeTargetBps ?? 30,
-        sellProfitTargetBps: input.sellProfitTargetBps ?? 500,
-        leverageL: new Decimal(input.leverageL ?? '0'),
-        allocationC: new Decimal(input.allocationC ?? 0.5),
+        ...config,
       },
     });
 
@@ -373,7 +405,7 @@ export const asymmetricService = {
     if (strategy.agentId && strategy.agentId !== agentId) {
       throw new Error('Strategy already linked to another agent');
     }
-    if (pairAddress && strategy.pairAddress !== pairAddress) {
+    if (pairAddress && !isSameAccount(strategy.pairAddress, pairAddress)) {
       throw new Error('Pair address does not match the registered strategy');
     }
 
@@ -444,7 +476,8 @@ export const asymmetricService = {
       newCapacity: input.isBuySide
         ? updated.buyCurve.maxCapacity
         : updated.sellCurve.maxCapacity,
-      status: 'SUCCESS',
+      // The wallet path only persists config: no tx is sent or verified here.
+      status: 'CONFIG_ONLY',
     });
 
     return updated;
@@ -474,13 +507,18 @@ export const asymmetricService = {
 
   // Called when event arrives but cooldown active or dust too small
   async accumulatePending(strategyId: string, amount: number): Promise<void> {
-    await prisma.asymmetricStrategy.update({
-      where: { id: strategyId },
-      data: {
-        pendingAmount: { increment: new Decimal(amount) },
-        status: 'COOLING_DOWN',
-      },
-    });
+    const strategy = await getRequiredStrategy(strategyId);
+    const data: Prisma.AsymmetricStrategyUpdateInput = {
+      pendingAmount: { increment: new Decimal(amount) },
+    };
+    // Dust below the profitability threshold is not a cooldown, and a
+    // suspended or paused strategy is never revived from here.
+    if (strategy.status === 'ACTIVE' || strategy.status === 'COOLING_DOWN')
+      data.status = isCoolingDown(strategy.lastRebalancedAt)
+        ? 'COOLING_DOWN'
+        : 'ACTIVE';
+
+    await prisma.asymmetricStrategy.update({ where: { id: strategyId }, data });
   },
 
   // Called on retry failure — suspends after MAX_RETRIES
@@ -503,6 +541,57 @@ export const asymmetricService = {
     });
 
     return suspended;
+  },
+
+  // Called when a rebalance cannot succeed for a deterministic reason (no
+  // delegation, guardrails, contract Err on dry-run). Nothing went on-chain,
+  // so it is neither a retry nor a suspension: the reason is surfaced in
+  // lastError and logged once per reason change, not once per event.
+  async recordSkipped(strategyId: string, reason: string): Promise<void> {
+    const strategy = await prisma.asymmetricStrategy.findUnique({
+      where: { id: strategyId },
+    });
+    if (!strategy || strategy.lastError === reason) return;
+
+    await prisma.asymmetricStrategy.update({
+      where: { id: strategyId },
+      data: { lastError: reason },
+    });
+    await safeRecordAuditLog({
+      strategyId,
+      side: 'SELL',
+      trigger: 'AUTO_REBALANCER',
+      acquiredAmount: 0,
+      newCapacity: strategy.sellMaxCapacity.toString(),
+      status: `SKIPPED_${reason.split(':')[0]}`,
+    });
+  },
+
+  // Owner-only way out of SUSPENDED_ERROR. Nothing goes on-chain: the next
+  // rebalance still passes the delegation/guardrail pre-flight and dry-run.
+  async reactivateStrategy(
+    strategyId: string,
+    userAddress: string,
+  ): Promise<StrategyStatusOutput> {
+    const strategy = await this.getStrategyForUser(strategyId, userAddress);
+    if (strategy.status !== 'SUSPENDED_ERROR')
+      throw new Error('Strategy is not suspended');
+
+    const updated = await prisma.asymmetricStrategy.update({
+      where: { id: strategyId },
+      data: { status: 'ACTIVE', retryCount: 0, lastError: null },
+    });
+    const output = formatStrategy(updated);
+    await safeRecordAuditLog({
+      strategyId,
+      side: 'SELL',
+      trigger: 'MANUAL',
+      acquiredAmount: 0,
+      newCapacity: output.sellCurve.maxCapacity,
+      status: 'CONFIG_ONLY',
+    });
+
+    return output;
   },
 
   async getRebalanceLogs(strategyId: string, limit = 50) {

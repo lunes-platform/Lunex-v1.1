@@ -3,7 +3,7 @@ import app from './testApp';
 import {
   ADMIN_AUTH_HEADER,
   buildSignedBody,
-  buildSignedQuery,
+  buildSignedReadHeaders,
 } from './authTestUtils';
 
 jest.mock('../../db', () => ({
@@ -130,7 +130,8 @@ describe('Affiliate API E2E', () => {
     it('should return code and link with valid address', async () => {
       const res = await request(app)
         .get('/api/v1/affiliate/code')
-        .query(buildSignedQuery('address', 'test-addr-123'));
+        .query({ address: 'test-addr-123' })
+        .set(buildSignedReadHeaders());
 
       expect(res.status).toBe(200);
       expect(res.body).toHaveProperty('code');
@@ -151,7 +152,8 @@ describe('Affiliate API E2E', () => {
     it('should return dashboard data with valid address', async () => {
       const res = await request(app)
         .get('/api/v1/affiliate/dashboard')
-        .query(buildSignedQuery('address', 'test-addr-123'));
+        .query({ address: 'test-addr-123' })
+        .set(buildSignedReadHeaders());
 
       expect(res.status).toBe(200);
       expect(res.body).toHaveProperty('dashboard');
@@ -176,7 +178,8 @@ describe('Affiliate API E2E', () => {
     it('should return empty tree for address without referrals', async () => {
       const res = await request(app)
         .get('/api/v1/affiliate/tree')
-        .query(buildSignedQuery('address', 'test-addr-123'));
+        .query({ address: 'test-addr-123' })
+        .set(buildSignedReadHeaders());
 
       expect(res.status).toBe(200);
       expect(res.body).toHaveProperty('tree');
@@ -194,7 +197,8 @@ describe('Affiliate API E2E', () => {
     it('should return empty payouts list', async () => {
       const res = await request(app)
         .get('/api/v1/affiliate/payouts')
-        .query(buildSignedQuery('address', 'test-addr-123'));
+        .query({ address: 'test-addr-123' })
+        .set(buildSignedReadHeaders());
 
       expect(res.status).toBe(200);
       expect(res.body).toHaveProperty('payouts');

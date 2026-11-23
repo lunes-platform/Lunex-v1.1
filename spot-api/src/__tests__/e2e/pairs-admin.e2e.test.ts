@@ -1,5 +1,6 @@
 import express from 'express';
 import request from 'supertest';
+import { encodeAddress } from '@polkadot/util-crypto';
 
 const mockPrisma = {
   pair: {
@@ -75,8 +76,8 @@ describe('Pairs admin API', () => {
       .set('Authorization', 'Bearer test-admin-secret-local-only-000000000001')
       .send({
         symbol: 'WLUNES/LUSDT',
-        baseToken: '5BaseToken',
-        quoteToken: '5QuoteToken',
+        baseToken: encodeAddress(new Uint8Array(32).fill(1), 42),
+        quoteToken: encodeAddress(new Uint8Array(32).fill(2), 42),
         baseName: 'Wrapped LUNES',
         quoteName: 'LUSDT',
       });

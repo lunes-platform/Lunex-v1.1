@@ -6,6 +6,7 @@ import { config } from '../config';
 import { log } from '../utils/logger';
 import { requireAdmin } from '../middleware/adminGuard';
 import { withTxTimeout, TxTimeoutError } from '../utils/txWithTimeout';
+import { RegisterPairSchema } from '../utils/validation';
 
 const router = Router();
 
@@ -156,26 +157,27 @@ router.post(
   requireAdmin,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
+      const parsed = RegisterPairSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({
+          error: 'Validation failed',
+          code: 'VALIDATION_ERROR',
+          details: parsed.error.issues,
+        });
+      }
       const {
         symbol,
         baseToken,
         quoteToken,
         baseName,
         quoteName,
-        baseDecimals = 8,
-        quoteDecimals = 8,
-        isNativeBase = false,
-        isNativeQuote = false,
-        makerFeeBps = 10,
-        takerFeeBps = 25,
-      } = req.body;
-
-      if (!symbol || !baseToken || !quoteToken || !baseName || !quoteName) {
-        return res.status(400).json({
-          error:
-            'Missing required fields: symbol, baseToken, quoteToken, baseName, quoteName',
-        });
-      }
+        baseDecimals,
+        quoteDecimals,
+        isNativeBase,
+        isNativeQuote,
+        makerFeeBps,
+        takerFeeBps,
+      } = parsed.data;
 
       const existing = await prisma.pair.findUnique({ where: { symbol } });
       if (existing) {

@@ -2,6 +2,7 @@ import { cryptoWaitReady, signatureVerify } from '@polkadot/util-crypto';
 import { getRedis } from '../utils/redis';
 import { config } from '../config';
 import { log } from '../utils/logger';
+import { ApiError } from './errors';
 import { walletRiskService } from '../services/walletRiskService';
 import {
   accountAddressVariants,
@@ -243,6 +244,32 @@ export function getSignedAuthInput(
   fallbackSource: 'query' | 'body' = 'query',
 ) {
   const fallback = req[fallbackSource] ?? {};
+  // The proof must travel in the X-Lunex-* headers (or in the body for
+  // mutations that sign in the body). A proof read from the URL ends up in
+  // access logs and browser history, so it is refused before anything is
+  // verified or any nonce is consumed. Headers, when present, win and the
+  // query is ignored.
+  if (fallbackSource === 'query' && !config.signing?.allowQuerySignedReads) {
+    const fromUrl = (header: string, key: string) =>
+      req.get(header) === undefined && fallback[key] !== undefined;
+    // The timestamp alone is not secret, so a bare query timestamp is left
+    // alone; it only counts as proof in the URL when the other proof parts
+    // already travel in the headers.
+    const headerProofStarted =
+      req.get('X-Lunex-Nonce') !== undefined ||
+      req.get('X-Lunex-Signature') !== undefined;
+    if (
+      fromUrl('X-Lunex-Nonce', 'nonce') ||
+      fromUrl('X-Lunex-Signature', 'signature') ||
+      (headerProofStarted && fromUrl('X-Lunex-Timestamp', 'timestamp'))
+    ) {
+      throw new ApiError(
+        400,
+        'SIGNED_PROOF_IN_URL',
+        'Send the signed proof in the X-Lunex-Nonce, X-Lunex-Timestamp and X-Lunex-Signature headers, not in the query string.',
+      );
+    }
+  }
   return {
     nonce: req.get('X-Lunex-Nonce') ?? firstSignedValue(fallback.nonce),
     timestamp:

@@ -5,7 +5,6 @@ import { agentAuth, optionalAgentAuth } from '../middleware/agentAuth';
 import {
   getSignedAuthInput,
   verifyWalletActionSignature,
-  verifyWalletReadSignature,
 } from '../middleware/auth';
 import {
   readAuthSchema,

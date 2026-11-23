@@ -1,6 +1,6 @@
 import request from 'supertest';
 import app from './testApp';
-import { buildSignedQuery } from './authTestUtils';
+import { buildSignedReadHeaders } from './authTestUtils';
 
 jest.mock('../../db', () => ({
   __esModule: true,
@@ -163,7 +163,8 @@ describe('Orders API E2E', () => {
     it('should return 200 with empty orders for valid signed read', async () => {
       const res = await request(app)
         .get('/api/v1/orders')
-        .query(buildSignedQuery('makerAddress', '5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY'));
+        .query({ makerAddress: '5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY' })
+        .set(buildSignedReadHeaders());
 
       expect(res.status).toBe(200);
       expect(res.body).toHaveProperty('orders');

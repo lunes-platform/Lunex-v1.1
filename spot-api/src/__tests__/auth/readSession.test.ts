@@ -317,14 +317,16 @@ describe('read sessions', () => {
       expect(revokeAgain.status).toBe(401);
     });
 
-    it('keep accepting the legacy per-request signature without a bearer', async () => {
+    it('keep accepting the per-request signature (headers) without a bearer', async () => {
       setSignatureValid(true);
-      const res = await request(app).get('/api/v1/orders').query({
-        makerAddress: ADDRESS,
-        nonce: 'legacy-read-nonce-1',
-        timestamp: Date.now(),
-        signature: '0xsigned-read',
-      });
+      const res = await request(app)
+        .get('/api/v1/orders')
+        .query({ makerAddress: ADDRESS })
+        .set({
+          'X-Lunex-Nonce': 'legacy-read-nonce-1',
+          'X-Lunex-Timestamp': String(Date.now()),
+          'X-Lunex-Signature': '0xsigned-read',
+        });
       expect(res.status).toBe(200);
       expect(signatureVerifyMock).toHaveBeenCalledTimes(1);
       expect(String(signatureVerifyMock.mock.calls[0][0])).toContain(
@@ -380,7 +382,8 @@ describe('read sessions', () => {
           price: '1',
           amount: '1',
           makerAddress: ADDRESS,
-          nonce: 'order-nonce-1',
+          // Order nonces must be a canonical decimal u64 (on-chain nonce key).
+          nonce: '1700000000000001',
           timestamp: Date.now(),
           signature: '0xforged',
         });

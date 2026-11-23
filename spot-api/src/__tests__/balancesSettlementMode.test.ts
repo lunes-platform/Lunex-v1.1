@@ -31,11 +31,11 @@ import balancesRouter from '../routes/balances';
 const app = express();
 app.use('/api/v1/balances', balancesRouter);
 
-const signedQuery = {
-  address: '5Wallet11111111111111111111111111111111111',
-  nonce: 'nonce-123456',
-  timestamp: String(Date.now()),
-  signature: '0xsignature',
+const signedQuery = { address: '5Wallet11111111111111111111111111111111111' };
+const signedHeaders = {
+  'X-Lunex-Nonce': 'nonce-123456',
+  'X-Lunex-Timestamp': String(Date.now()),
+  'X-Lunex-Signature': '0xsignature',
 };
 
 beforeEach(() => {
@@ -69,7 +69,10 @@ describe('GET /api/v1/balances/settlement', () => {
 describe('GET /api/v1/balances', () => {
   it('tags the balance list with the settlement mode', async () => {
     mockSettlement.isEnabled.mockReturnValue(false);
-    const res = await request(app).get('/api/v1/balances').query(signedQuery);
+    const res = await request(app)
+      .get('/api/v1/balances')
+      .query(signedQuery)
+      .set(signedHeaders);
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ balances: [], settlementEnabled: false });
   });

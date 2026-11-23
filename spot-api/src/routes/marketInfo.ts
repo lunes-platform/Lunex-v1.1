@@ -12,17 +12,26 @@ import {
   type Response,
   type NextFunction,
 } from 'express';
-import { PrismaClient } from '@prisma/client';
+import prisma from '../db';
 import { subqueryClient } from '../services/subqueryClient';
+import { parsePairSymbol } from '../utils/validation';
 
-const prisma = new PrismaClient();
 const router = Router();
 
 router.get(
   '/:pairSymbol/info',
   async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const symbol = decodeURIComponent(req.params.pairSymbol);
+      // Express already decoded the path segment; decoding again would turn
+      // a literal '%' into a URIError (500).
+      const parsed = parsePairSymbol(undefined, req.params.pairSymbol);
+      if (!parsed.ok) {
+        return res.status(400).json({
+          error: 'Invalid pair symbol',
+          code: 'VALIDATION_ERROR',
+        });
+      }
+      const { symbol } = parsed;
 
       // Fetch pair metadata from DB
       const pair = await prisma.pair.findUnique({ where: { symbol } });

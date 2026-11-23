@@ -1,10 +1,10 @@
 import fs from 'fs/promises';
-import path from 'path';
 import { ApiPromise, WsProvider } from '@polkadot/api';
 import { ContractPromise } from '@polkadot/api-contract';
 import prisma from '../db';
 import { config } from '../config';
 import { log } from '../utils/logger';
+import { readContractMetadataAsync } from '../utils/contractMetadata';
 import { subqueryClient } from './subqueryClient';
 import { rebalancerService } from './rebalancerService';
 
@@ -45,48 +45,55 @@ type KnownContractDecoder = {
 
 const ACCOUNT_REGEX = /^[1-9A-HJ-NP-Za-km-z]{32,64}$/;
 const PAIR_REGEX = /[A-Z0-9]{2,12}\/[A-Z0-9]{2,12}/;
-const REPO_ROOT = path.resolve(__dirname, '../../..');
-const DEPLOYED_ADDRESSES_PATH = path.resolve(
-  REPO_ROOT,
-  'spot-api',
-  'deployed-addresses.json',
-);
-const ROUTER_ABI_PATH = path.resolve(
-  REPO_ROOT,
-  'lunes-dex-main',
-  'src',
-  'abis',
-  'Router.json',
-);
-const PAIR_ABI_PATH = path.resolve(
-  REPO_ROOT,
-  'lunes-dex-main',
-  'src',
-  'abis',
-  'Pair.json',
-);
-const WNATIVE_ABI_PATH = path.resolve(
-  REPO_ROOT,
-  'lunes-dex-main',
-  'src',
-  'abis',
-  'WNative.json',
-);
-const COPY_VAULT_ABI_PATH = path.resolve(
-  REPO_ROOT,
-  'lunes-dex-main',
-  'src',
-  'abis',
-  'CopyVault.json',
-);
-const ASYMMETRIC_PAIR_ABI_PATH = path.resolve(
-  REPO_ROOT,
-  'lunes-dex-main',
-  'src',
-  'abis',
-  'AsymmetricPair.json',
-);
+const ADDRESSES_PATH_VAR = 'SOCIAL_ANALYTICS_ADDRESSES_PATH';
+const REQUIRED_DEPLOYMENT_KEYS = ['router', 'wnative'];
 const PLANCKS_PER_UNIT = 1_000_000_000_000;
+
+/**
+ * Reads the deployment address file used by the RPC indexing path. Throws a
+ * message naming the file and SOCIAL_ANALYTICS_ADDRESSES_PATH when the file is
+ * not configured, missing, not a JSON object, or lacks a valid router/wnative.
+ */
+export async function readDeploymentAddresses(
+  filePath: string,
+): Promise<Record<string, unknown>> {
+  if (!filePath) {
+    throw new Error(
+      `${ADDRESSES_PATH_VAR} is not set: the RPC indexing path needs the deployment address file`,
+    );
+  }
+  let content: string;
+  try {
+    content = await fs.readFile(filePath, 'utf-8');
+  } catch {
+    throw new Error(
+      `Deployment address file not found at ${filePath} (${ADDRESSES_PATH_VAR})`,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch {
+    throw new Error(
+      `Deployment address file ${filePath} (${ADDRESSES_PATH_VAR}) is not valid JSON`,
+    );
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(
+      `Deployment address file ${filePath} (${ADDRESSES_PATH_VAR}) is not a JSON object`,
+    );
+  }
+  const addresses = parsed as Record<string, unknown>;
+  for (const key of REQUIRED_DEPLOYMENT_KEYS) {
+    const value = addresses[key];
+    if (typeof value !== 'string' || !ACCOUNT_REGEX.test(value)) {
+      throw new Error(
+        `Deployment address file ${filePath} (${ADDRESSES_PATH_VAR}) has no valid "${key}" address`,
+      );
+    }
+  }
+  return addresses;
+}
 
 function getAnalyticsDb() {
   // TODO(types): typing this client surfaces a pre-existing bug — the
@@ -252,11 +259,6 @@ function getBlockTimestamp(extrinsics: any[]) {
   return Number.isFinite(timestamp) && timestamp > 0 ? timestamp : Date.now();
 }
 
-async function readJsonFile(filePath: string) {
-  const content = await fs.readFile(filePath, 'utf-8');
-  return JSON.parse(content);
-}
-
 function normalizeTokenSymbol(key: string) {
   if (key.toLowerCase() === 'wnative') return 'WLUNES';
   return key.toUpperCase();
@@ -297,12 +299,27 @@ class SocialIndexerService {
   private initPromise: Promise<boolean> | null = null;
   private knownContracts = new Map<string, KnownContractDecoder>();
   private tokenSymbolsByAddress = new Map<string, string>();
+  private addressSourceError: string | null = null;
 
   isEnabled() {
     return config.socialAnalytics.enabled && Boolean(config.blockchain.wsUrl);
   }
 
   private async initialize() {
+    // Fail closed: without a usable address source the RPC path cannot tell
+    // which contracts to decode, so it does not start.
+    try {
+      await readDeploymentAddresses(config.socialAnalytics.addressesPath);
+    } catch (error) {
+      this.addressSourceError =
+        error instanceof Error ? error.message : String(error);
+      log.error(
+        { err: error },
+        '[SocialIndexer] Deployment address source unavailable; RPC indexing disabled',
+      );
+      return false;
+    }
+
     try {
       const provider = new WsProvider(config.blockchain.wsUrl);
       this.api = await ApiPromise.create({ provider });
@@ -392,12 +409,12 @@ class SocialIndexerService {
         asymmetricPairAbi,
         asymmetricStrategies,
       ] = await Promise.all([
-        readJsonFile(DEPLOYED_ADDRESSES_PATH),
-        readJsonFile(ROUTER_ABI_PATH),
-        readJsonFile(PAIR_ABI_PATH),
-        readJsonFile(WNATIVE_ABI_PATH),
-        readJsonFile(COPY_VAULT_ABI_PATH).catch(() => null),
-        readJsonFile(ASYMMETRIC_PAIR_ABI_PATH).catch(() => null),
+        readDeploymentAddresses(config.socialAnalytics.addressesPath),
+        readContractMetadataAsync('Router'),
+        readContractMetadataAsync('Pair'),
+        readContractMetadataAsync('WNative'),
+        readContractMetadataAsync('CopyVault').catch(() => null),
+        readContractMetadataAsync('AsymmetricPair').catch(() => null),
         prisma.asymmetricStrategy
           .findMany({
             select: { pairAddress: true },
@@ -1321,7 +1338,7 @@ class SocialIndexerService {
     if (!isReady || !this.api) {
       await this.updateCursor({
         status: 'ERROR',
-        lastError: 'Blockchain API unavailable',
+        lastError: this.addressSourceError ?? 'Blockchain API unavailable',
       });
       return {
         enabled: true,

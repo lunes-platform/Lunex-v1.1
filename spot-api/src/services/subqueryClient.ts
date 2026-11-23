@@ -111,6 +111,8 @@ export interface SubqueryListingEvent {
   blockNumber: string;
   timestamp: string;
   extrinsicHash: string | null;
+  /** Emitting contract (SS58); proofs only trust the configured ones. */
+  contractAddress: string;
   kind:
     | 'TOKEN_LISTED'
     | 'LIQUIDITY_LOCKED'
@@ -208,6 +210,7 @@ export const subqueryClient = {
             blockNumber
             timestamp
             extrinsicHash
+            contractAddress
             kind
             listingId
             lockId

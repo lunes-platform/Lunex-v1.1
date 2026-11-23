@@ -6,7 +6,6 @@ import { requireAdmin } from '../middleware/adminGuard';
 import {
   getSignedAuthInput,
   verifyWalletActionSignature,
-  verifyWalletReadSignature,
 } from '../middleware/auth';
 import {
   readAuthSchema,

@@ -1,5 +1,11 @@
 const MAX_BALANCE = (1n << 128n) - 1n;
 
+/**
+ * Mirror of `constants::MIN_TRADE_AMOUNT` in the SpotSettlement contract:
+ * settle_trade rejects a fill below this many base units (TradeTooSmall).
+ */
+export const MIN_TRADE_AMOUNT_UNITS = 1_000_000n;
+
 export function toSettlementOrderPriceUnits(
   order: { type: string; side: string; price: string },
   pair: { baseDecimals: number; quoteDecimals?: number },

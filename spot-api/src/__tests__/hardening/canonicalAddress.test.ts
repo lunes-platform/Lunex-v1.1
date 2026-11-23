@@ -123,6 +123,8 @@ describe('request schemas normalize wallet addresses', () => {
       price: '1',
       amount: '1',
       ...signed,
+      // Order nonces must be a canonical decimal u64 (on-chain nonce key).
+      nonce: '123456',
       makerAddress: lunes,
     });
     expect(order.makerAddress).toBe(generic);

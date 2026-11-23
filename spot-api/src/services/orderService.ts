@@ -45,7 +45,12 @@ import {
   spotAssetKey,
   toSpotUnits,
   quoteReserveUnits,
+  spotUnitsToDecimal,
 } from '../utils/spotReservation';
+import {
+  MIN_TRADE_AMOUNT_UNITS,
+  toSettlementPriceUnits,
+} from '../utils/settlementUnits';
 import { broadcastOrderbook } from '../websocket/server';
 
 const STOP_PENDING_STATUS = 'PENDING_TRIGGER';
@@ -119,6 +124,39 @@ async function finalizeMarketLikeOrder(orderId: string) {
   return currentOrder;
 }
 
+/**
+ * Bound on the TOTAL quote a taker order trades in its immediate matches:
+ * at least `minQuoteOut` received (SELL) / at most `maxQuoteIn` paid (BUY).
+ * Internal only (router swaps), never part of the signed order terms.
+ */
+export type TakerQuoteBound = {
+  minQuoteOut?: Decimal;
+  maxQuoteIn?: Decimal;
+};
+
+// Same precision as tradeService, so the bound sees the recorded amounts.
+const QuoteDecimal = Decimal.clone({ precision: 80 });
+
+function isWithinTakerQuoteBound(
+  matches: MatchResult[],
+  bound: TakerQuoteBound,
+  quoteDecimals: number,
+) {
+  // Per-fill quote rounded exactly like tradeService.processMatches records it.
+  const totalQuote = matches.reduce(
+    (sum, match) =>
+      sum.plus(
+        new QuoteDecimal(match.fillAmount.toString())
+          .mul(match.fillPrice.toString())
+          .toDecimalPlaces(quoteDecimals, Decimal.ROUND_DOWN),
+      ),
+    new QuoteDecimal(0),
+  );
+  if (bound.minQuoteOut && totalQuote.lt(bound.minQuoteOut)) return false;
+  if (bound.maxQuoteIn && totalQuote.gt(bound.maxQuoteIn)) return false;
+  return true;
+}
+
 async function executeOrderOnBook(
   pairId: string,
   pairSymbol: string,
@@ -131,6 +169,7 @@ async function executeOrderOnBook(
     makerAddress: string;
     timeInForce?: string;
   },
+  takerQuoteBound?: TakerQuoteBound & { quoteDecimals: number },
 ) {
   const executableAmount = decimalToNumber(order.remainingAmount);
   if (executableAmount <= 0) {
@@ -173,6 +212,30 @@ async function executeOrderOnBook(
         where: { id: order.id },
         data: { status: 'CANCELLED' },
       });
+    }
+
+    if (
+      takerQuoteBound &&
+      !isWithinTakerQuoteBound(
+        matches,
+        takerQuoteBound,
+        takerQuoteBound.quoteDecimals,
+      )
+    ) {
+      book.restoreCheckpoint(checkpoint);
+      // Nothing was matched: compensate the row created for this order in the
+      // same call so a refused swap leaves no order behind.
+      await prisma.order.delete({ where: { id: order.id } }).catch(() =>
+        prisma.order.update({
+          where: { id: order.id },
+          data: { status: 'CANCELLED' },
+        }),
+      );
+      throw new ApiError(
+        409,
+        'TAKER_QUOTE_BOUND_NOT_MET',
+        'Order was not executed: its fills would not meet the total quote bound',
+      );
     }
 
     if (matches.length > 0) {
@@ -375,11 +438,118 @@ async function assertValidOnChainState(
   }
 }
 
+/**
+ * The matching engine still holds prices and amounts as JS numbers. A decimal
+ * string that does not survive the Number round-trip would be matched (and
+ * then settled) at a value the maker never signed.
+ */
+function isExactJsNumber(value: string): boolean {
+  try {
+    return new Decimal(Number(value).toString()).eq(new Decimal(value));
+  } catch {
+    return false;
+  }
+}
+
+const ORDER_DECIMAL_SYNTAX = /^\+?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
+const ORDER_DECIMAL_SCALE = 18;
+const ORDER_DECIMAL_LIMIT = new Decimal(10).pow(18);
+
+/**
+ * Order.price / stopPrice / amount are Decimal(36,18) columns. A value the
+ * column would round no longer matches the signed order message settlement
+ * rebuilds from the row (every fill would fail signature verification), and
+ * more than 18 integer digits overflow the column.
+ */
+function isStorableOrderDecimal(value: string): boolean {
+  if (!ORDER_DECIMAL_SYNTAX.test(value)) return false;
+  const parsed = new Decimal(value);
+  return (
+    parsed.isFinite() &&
+    parsed.decimalPlaces() <= ORDER_DECIMAL_SCALE &&
+    parsed.lt(ORDER_DECIMAL_LIMIT)
+  );
+}
+
+/**
+ * Intake gate for order terms the SpotSettlement contract can never settle
+ * or the matching engine cannot hold exactly. It runs in both settlement
+ * modes: a ledger-mode order can still be resting when on-chain settlement
+ * is switched on.
+ */
+function assertSettleableOrderTerms(
+  pair: { baseDecimals: number; quoteDecimals: number },
+  input: CreateOrderInput,
+) {
+  let amount: Decimal | null = null;
+  try {
+    amount = new Decimal(input.amount);
+  } catch {
+    // Reported below.
+  }
+  if (!amount || !amount.isFinite() || amount.isNegative()) {
+    throw ApiError.badRequest('Invalid order amount');
+  }
+
+  let baseUnits: bigint;
+  try {
+    baseUnits = toSpotUnits(input.amount, pair.baseDecimals);
+  } catch {
+    throw ApiError.badRequest(
+      'Amount cannot be represented exactly in token units',
+    );
+  }
+  // settle_trade rejects a fill below MIN_TRADE_AMOUNT (TradeTooSmall), so an
+  // order that small could never settle, not even as a single full fill.
+  if (baseUnits < MIN_TRADE_AMOUNT_UNITS) {
+    throw ApiError.badRequest('Order amount is below the minimum trade size', {
+      minAmount: spotUnitsToDecimal(
+        MIN_TRADE_AMOUNT_UNITS,
+        pair.baseDecimals,
+      ).toFixed(),
+    });
+  }
+
+  if (input.type === 'LIMIT' || input.type === 'STOP_LIMIT') {
+    try {
+      toSettlementPriceUnits(input.price ?? '', pair);
+    } catch (err) {
+      throw ApiError.badRequest(
+        err instanceof Error ? err.message : 'Invalid order price',
+      );
+    }
+  }
+
+  const numericTerms: Array<[string, string | undefined]> = [
+    ['amount', input.amount],
+    ['price', input.price],
+    ['stopPrice', input.stopPrice],
+  ];
+  for (const [field, value] of numericTerms) {
+    if (value === undefined) continue;
+    if (!isExactJsNumber(value)) {
+      throw ApiError.badRequest(
+        `Order ${field} exceeds the numeric precision supported by the matching engine`,
+      );
+    }
+    // Every order type: a MARKET/STOP order may carry a superfluous price
+    // that is still signed and stored.
+    if (!isStorableOrderDecimal(value)) {
+      throw ApiError.badRequest(
+        `Order ${field} must have at most 18 integer digits and 18 decimal places`,
+      );
+    }
+  }
+}
+
 export const orderService = {
   /**
    * Create a new order, attempt matching, persist to DB
    */
-  async createOrder(rawInput: CreateOrderInput) {
+  async createOrder(
+    rawInput: CreateOrderInput,
+    options: { takerQuoteBound?: TakerQuoteBound } = {},
+  ) {
     // M-09: one string per key for storage, ban check, balance reservation
     // and self-trade comparison. Agent API-key orders reach here with
     // `agent.walletAddress`, which no request schema normalized.
@@ -429,6 +599,7 @@ export const orderService = {
     ) {
       throw new Error('stopPrice required for STOP/STOP_LIMIT orders');
     }
+    assertSettleableOrderTerms(pair, input);
 
     // 3. Compute order hash
     const orderHash = computeOrderHash({
@@ -497,7 +668,15 @@ export const orderService = {
 
         // 6. Add active orders to the in-memory book and attempt matching
         if (input.type === 'LIMIT' || input.type === 'MARKET') {
-          await executeOrderOnBook(pair.id, pair.symbol, order);
+          await executeOrderOnBook(
+            pair.id,
+            pair.symbol,
+            order,
+            options.takerQuoteBound && {
+              ...options.takerQuoteBound,
+              quoteDecimals: pair.quoteDecimals,
+            },
+          );
         }
 
         await processTriggeredOrders(pair.id, pair.symbol);

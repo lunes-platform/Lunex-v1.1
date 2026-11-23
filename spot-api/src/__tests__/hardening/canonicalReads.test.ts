@@ -86,7 +86,12 @@ it('a query signed and sent in prefix 57 returns rows stored in 42', async () =>
 
   const res = await request(app)
     .get('/api/v1/orders')
-    .query({ makerAddress: lunes, nonce, timestamp, signature });
+    .query({ makerAddress: lunes })
+    .set({
+      'X-Lunex-Nonce': nonce,
+      'X-Lunex-Timestamp': String(timestamp),
+      'X-Lunex-Signature': signature,
+    });
 
   expect(res.status).toBe(200);
   expect(getUserOrders).toHaveBeenCalledWith(generic, undefined, 50, 0);
@@ -94,12 +99,14 @@ it('a query signed and sent in prefix 57 returns rows stored in 42', async () =>
 });
 
 it('an undecodable address on a signed read is still a 400', async () => {
-  const res = await request(app).get('/api/v1/orders').query({
-    makerAddress: 'not-an-address',
-    nonce: 'read-nonce-bad-1',
-    timestamp: Date.now(),
-    signature: '0x12345678',
-  });
+  const res = await request(app)
+    .get('/api/v1/orders')
+    .query({ makerAddress: 'not-an-address' })
+    .set({
+      'X-Lunex-Nonce': 'read-nonce-bad-1',
+      'X-Lunex-Timestamp': String(Date.now()),
+      'X-Lunex-Signature': '0x12345678',
+    });
   expect(res.status).toBe(400);
   expect(getUserOrders).not.toHaveBeenCalled();
 });

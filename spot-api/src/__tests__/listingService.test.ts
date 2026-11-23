@@ -5,6 +5,7 @@ jest.mock('../db', () => ({
   default: {
     tokenListing: {
       findUnique: jest.fn(),
+      findFirst: jest.fn(),
       create: jest.fn(),
       update: jest.fn(),
     },
@@ -12,6 +13,7 @@ jest.mock('../db', () => ({
       create: jest.fn(),
       update: jest.fn(),
     },
+    $transaction: jest.fn(),
   },
 }));
 
@@ -19,13 +21,22 @@ jest.mock('../services/tokenRegistryService', () => ({
   registerToken: jest.fn(),
 }));
 
+// The finalized-event proof has no NODE_ENV=test bypass any more; its own
+// behaviour is covered by listingProofService.test.ts.
+jest.mock('../services/listingProofService', () => ({
+  verifyListingActivationProof: jest.fn(),
+  verifyListingUnlockProof: jest.fn(),
+}));
+
 import prisma from '../db';
 import { registerToken } from '../services/tokenRegistryService';
+import { verifyListingActivationProof } from '../services/listingProofService';
 import { activateListing, createListing } from '../services/listingService';
 
 const prismaMock = prisma as unknown as {
   tokenListing: {
     findUnique: jest.Mock;
+    findFirst: jest.Mock;
     create: jest.Mock;
     update: jest.Mock;
   };
@@ -33,6 +44,7 @@ const prismaMock = prisma as unknown as {
     create: jest.Mock;
     update: jest.Mock;
   };
+  $transaction: jest.Mock;
 };
 
 const registerTokenMock = registerToken as jest.Mock;
@@ -41,6 +53,16 @@ describe('listingService production safety', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     prismaMock.tokenListing.findUnique.mockResolvedValue(null);
+    prismaMock.tokenListing.findFirst.mockResolvedValue(null);
+    prismaMock.$transaction.mockImplementation(
+      async (fn: (tx: unknown) => unknown) => fn(prismaMock),
+    );
+    (verifyListingActivationProof as jest.Mock).mockResolvedValue({
+      liquidityLocked: {
+        timestamp: '2026-11-10T00:00:00.000Z',
+        unlockTimestamp: '1790000000000',
+      },
+    });
     prismaMock.tokenListing.create.mockImplementation(async ({ data }) => ({
       id: 'listing-1',
       ...data,
@@ -124,7 +146,7 @@ describe('listingService production safety', () => {
       onChainLockId: 11,
       pairAddress: '5PairAddress',
       lpTokenAddress: '5LpTokenAddress',
-      lpAmount: '123.45',
+      lpAmount: '12345',
       txHash: '0xfinalizedtx',
     });
 
@@ -134,7 +156,7 @@ describe('listingService production safety', () => {
           status: ListingStatus.ACTIVE,
           onChainListingId: 7,
           pairAddress: '5PairAddress',
-          lpAmount: '123.45',
+          lpAmount: '12345',
           txHash: '0xfinalizedtx',
         }),
       }),
@@ -146,7 +168,7 @@ describe('listingService production safety', () => {
           ownerAddress: '5OwnerAddress',
           pairAddress: '5PairAddress',
           lpTokenAddress: '5LpTokenAddress',
-          lpAmount: '123.45',
+          lpAmount: '12345',
           status: 'LOCKED',
           onChainLockId: 11,
           txHashLock: '0xfinalizedtx',

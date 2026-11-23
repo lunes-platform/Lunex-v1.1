@@ -1,5 +1,6 @@
 import { decodeAddress, encodeAddress } from '@polkadot/util-crypto';
 import { z } from 'zod';
+import { isCanonicalOrderNonce } from './orderNonce';
 
 /**
  * SS58 prefix every wallet address is stored and compared in (M-09). There is
@@ -154,7 +155,7 @@ const avatarDataUri = z
     message: 'Avatar must be a PNG, JPEG or WebP data URI',
   });
 
-const positiveDecimalString = z
+export const positiveDecimalString = z
   .string()
   .min(1)
   .max(128)
@@ -167,26 +168,59 @@ const positiveDecimalString = z
     { message: 'Must be a positive number' },
   );
 
+export const pairSymbolString = z
+  .string()
+  .min(1)
+  .max(32)
+  .regex(/^[A-Z0-9]+\/[A-Z0-9]+$/, {
+    message: 'Invalid pair symbol format (e.g. LUNES/LUSDT)',
+  });
+
 export const CreateOrderSchema = z.object({
-  pairSymbol: z
-    .string()
-    .min(1)
-    .max(32)
-    .regex(/^[A-Z0-9]+\/[A-Z0-9]+$/, {
-      message: 'Invalid pair symbol format (e.g. LUNES/LUSDT)',
-    }),
+  pairSymbol: pairSymbolString,
   side: z.enum(['BUY', 'SELL']),
   type: z.enum(['LIMIT', 'MARKET', 'STOP', 'STOP_LIMIT']),
   price: positiveDecimalString.optional(), // Required for LIMIT, STOP_LIMIT
   stopPrice: positiveDecimalString.optional(), // Required for STOP, STOP_LIMIT
   amount: positiveDecimalString,
   timeInForce: z.enum(['GTC', 'IOC', 'FOK']).default('GTC'),
-  nonce: z.string().min(1),
+  // On-chain nonce key is (maker, u64): anything else can never be settled
+  // or cancelled by the SpotSettlement contract.
+  nonce: z.string().refine(isCanonicalOrderNonce, {
+    message: 'Nonce must be a canonical decimal u64',
+  }),
   timestamp: z.coerce.number().int().positive(),
   signature: z.string().min(1),
   makerAddress: ss58Address,
   expiresAt: z.string().datetime().optional(),
 });
+
+const nonNegativeInt = (max: number) => z.number().int().min(0).max(max);
+
+/**
+ * Admin pair registration. The symbol uses the order-intake format (an
+ * unlisted-for-trading pair would otherwise appear in /pairs and reject every
+ * order); tokens are canonical accounts; decimals and fees are bounded
+ * integers so toSpotUnits and the settlement conversions never see junk.
+ */
+export const RegisterPairSchema = z
+  .object({
+    symbol: pairSymbolString,
+    baseToken: ss58Address,
+    quoteToken: ss58Address,
+    baseName: z.string().trim().min(1).max(64),
+    quoteName: z.string().trim().min(1).max(64),
+    baseDecimals: nonNegativeInt(18).default(8),
+    quoteDecimals: nonNegativeInt(18).default(8),
+    isNativeBase: z.boolean().default(false),
+    isNativeQuote: z.boolean().default(false),
+    makerFeeBps: nonNegativeInt(500).default(10),
+    takerFeeBps: nonNegativeInt(500).default(25),
+  })
+  .refine((pair) => pair.baseToken !== pair.quoteToken, {
+    message: 'baseToken and quoteToken must differ',
+    path: ['quoteToken'],
+  });
 
 export const CancelOrderSchema = SignedWalletActionSchema.extend({
   makerAddress: ss58Address,
