@@ -6,6 +6,9 @@
 #
 # This committed file holds dev defaults so local IDE tooling has something to
 # parse, but the production runtime ALWAYS regenerates it from the template.
+# It points at the plain bundle (dist/index.js), whose emitter allowlist is not
+# rendered: run as-is it ignores every contract event. Only entrypoint.sh
+# produces a bundle that accepts events (see README).
 # ─────────────────────────────────────────────────────────────────────────────
 specVersion: "1.0.0"
 name: lunex-subquery
@@ -36,6 +39,11 @@ dataSources:
     mapping:
       file: ./dist/index.js
       handlers:
+        - handler: handlePairCreated
+          kind: substrate/EventHandler
+          filter:
+            module: contracts
+            method: ContractEmitted
         - handler: handleRouterSwap
           kind: substrate/EventHandler
           filter:
@@ -122,6 +130,46 @@ dataSources:
             module: contracts
             method: ContractEmitted
         - handler: handleRewardClaimed
+          kind: substrate/EventHandler
+          filter:
+            module: contracts
+            method: ContractEmitted
+        - handler: handleProposalCreated
+          kind: substrate/EventHandler
+          filter:
+            module: contracts
+            method: ContractEmitted
+        - handler: handleVoted
+          kind: substrate/EventHandler
+          filter:
+            module: contracts
+            method: ContractEmitted
+        - handler: handleProposalQueued
+          kind: substrate/EventHandler
+          filter:
+            module: contracts
+            method: ContractEmitted
+        - handler: handleProposalExecuted
+          kind: substrate/EventHandler
+          filter:
+            module: contracts
+            method: ContractEmitted
+        - handler: handleTradingRewardsFunded
+          kind: substrate/EventHandler
+          filter:
+            module: contracts
+            method: ContractEmitted
+        - handler: handleApyRewardsFunded
+          kind: substrate/EventHandler
+          filter:
+            module: contracts
+            method: ContractEmitted
+        - handler: handleRewardsDistributed
+          kind: substrate/EventHandler
+          filter:
+            module: contracts
+            method: ContractEmitted
+        - handler: handleDistributionProgress
           kind: substrate/EventHandler
           filter:
             module: contracts

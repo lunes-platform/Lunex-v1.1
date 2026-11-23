@@ -26,12 +26,26 @@ network:
 
 dataSources:
   # Single dataSource — all ink! ContractEmitted events.
-  # Handlers discriminate by contract address + event selector at runtime.
+  # Handlers discriminate by event label AND emitting contract at runtime: an
+  # event is accepted only from an allowlisted address (factory, router,
+  # staking, spot settlement, listing manager, liquidity lock, copy vaults), or
+  # from a pair registered by the allowlisted factory. The allowlist is rendered
+  # by entrypoint.sh into dist/index.rendered.js (a copy of the built bundle);
+  # an unconfigured indexer ignores every contract event.
+  #
+  # startBlock must not be later than the factory's first block, otherwise
+  # pairs created before it are never registered and their events are ignored.
   - kind: substrate/Runtime
     startBlock: __LUNES_START_BLOCK__
     mapping:
-      file: ./dist/index.js
+      file: ./dist/index.rendered.js
       handlers:
+        # ── Factory: pair registry (must precede the pair/router handlers) ─
+        - handler: handlePairCreated
+          kind: substrate/EventHandler
+          filter:
+            module: contracts
+            method: ContractEmitted
         # ── Router: swaps & liquidity ──────────────────────────────────
         - handler: handleRouterSwap
           kind: substrate/EventHandler
@@ -125,6 +139,48 @@ dataSources:
             module: contracts
             method: ContractEmitted
         - handler: handleRewardClaimed
+          kind: substrate/EventHandler
+          filter:
+            module: contracts
+            method: ContractEmitted
+        # ── Staking governance: proposals & votes ──────────────────────
+        - handler: handleProposalCreated
+          kind: substrate/EventHandler
+          filter:
+            module: contracts
+            method: ContractEmitted
+        - handler: handleVoted
+          kind: substrate/EventHandler
+          filter:
+            module: contracts
+            method: ContractEmitted
+        - handler: handleProposalQueued
+          kind: substrate/EventHandler
+          filter:
+            module: contracts
+            method: ContractEmitted
+        - handler: handleProposalExecuted
+          kind: substrate/EventHandler
+          filter:
+            module: contracts
+            method: ContractEmitted
+        # ── Staking rewards: pool funding & distribution ───────────────
+        - handler: handleTradingRewardsFunded
+          kind: substrate/EventHandler
+          filter:
+            module: contracts
+            method: ContractEmitted
+        - handler: handleApyRewardsFunded
+          kind: substrate/EventHandler
+          filter:
+            module: contracts
+            method: ContractEmitted
+        - handler: handleRewardsDistributed
+          kind: substrate/EventHandler
+          filter:
+            module: contracts
+            method: ContractEmitted
+        - handler: handleDistributionProgress
           kind: substrate/EventHandler
           filter:
             module: contracts

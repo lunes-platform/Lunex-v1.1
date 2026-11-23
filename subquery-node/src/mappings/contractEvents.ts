@@ -45,6 +45,8 @@ import { hexToU8a, u8aToHex } from '@polkadot/util'
 
 export type ContractEmittedRaw = {
   contract: string
+  /** 0x hex public key of the emitting contract, when the codec exposes it. */
+  contractKey?: string
   payload: Uint8Array
   payloadHex: string
   topics: string[]
@@ -78,6 +80,16 @@ export function readContractEmitted(event: SubstrateEvent): ContractEmittedRaw |
     if (!data || data.length < 2) return undefined
 
     const contract = data[0].toString()
+    // Network-independent identity of the emitter (AccountId codecs expose the
+    // raw public key through toHex()); the SS58 string above depends on the
+    // chain's address prefix.
+    let contractKey: string | undefined
+    try {
+      const hex = (data[0] as unknown as { toHex?: () => string }).toHex?.()
+      if (typeof hex === 'string' && /^0x[0-9a-fA-F]{64}$/.test(hex)) contractKey = hex.toLowerCase()
+    } catch {
+      contractKey = undefined
+    }
     // data[1] is the Bytes payload
     const payloadHex = (data[1] as unknown as { toHex: () => string }).toHex()
     const payload = hexToU8a(payloadHex)
@@ -93,26 +105,38 @@ export function readContractEmitted(event: SubstrateEvent): ContractEmittedRaw |
     const topics = topicsCodec.map((t) => (t as { toString: () => string }).toString())
     const label = topics.length > 0 ? topicToLabel(topics[0]) : ''
 
-    return { contract, payload, payloadHex, topics, label }
+    return { contract, contractKey, payload, payloadHex, topics, label }
   } catch {
     return undefined
   }
 }
 
+// Every primitive below is bounds-checked: reading past the end of the payload
+// throws, and each decoder's try/catch turns that into `undefined`. A payload
+// that is too short therefore never decodes into zero-filled fields.
+function assertRange(bytes: Uint8Array, offset: number, n: number): void {
+  if (!Number.isInteger(offset) || offset < 0 || offset + n > bytes.length) {
+    throw new RangeError(`payload too short: need ${n} byte(s) at offset ${offset}, have ${bytes.length}`)
+  }
+}
+
+/** Read one byte at `offset`. */
+function readU8(bytes: Uint8Array, offset: number): number {
+  assertRange(bytes, offset, 1)
+  return bytes[offset]
+}
+
 /** Read a little-endian u128 from `bytes` at `offset`. */
 function readU128LE(bytes: Uint8Array, offset: number): bigint {
-  let v = BigInt(0)
-  for (let i = 15; i >= 0; i--) {
-    v = (v << BigInt(8)) | BigInt(bytes[offset + i] ?? 0)
-  }
-  return v
+  return readUintLE(bytes, offset, 16)
 }
 
 /** Read an unsigned little-endian integer of `n` bytes at `offset`. */
 function readUintLE(bytes: Uint8Array, offset: number, n: number): bigint {
+  assertRange(bytes, offset, n)
   let v = BigInt(0)
   for (let i = n - 1; i >= 0; i--) {
-    v = (v << BigInt(8)) | BigInt(bytes[offset + i] ?? 0)
+    v = (v << BigInt(8)) | BigInt(bytes[offset + i])
   }
   return v
 }
@@ -129,19 +153,19 @@ function readU32LE(bytes: Uint8Array, offset: number): bigint {
 
 /** Read a SCALE compact-encoded length (returns value + bytes consumed). */
 function readCompactLen(bytes: Uint8Array, offset: number): { value: number; size: number } {
-  const b0 = bytes[offset] ?? 0
+  const b0 = readU8(bytes, offset)
   const mode = b0 & 0b11
   if (mode === 0b00) return { value: b0 >> 2, size: 1 }
   if (mode === 0b01) {
-    const v = ((b0 >> 2) | ((bytes[offset + 1] ?? 0) << 6)) >>> 0
+    const v = ((b0 >> 2) | (readU8(bytes, offset + 1) << 6)) >>> 0
     return { value: v, size: 2 }
   }
   if (mode === 0b10) {
     const v =
       ((b0 >> 2) |
-        ((bytes[offset + 1] ?? 0) << 6) |
-        ((bytes[offset + 2] ?? 0) << 14) |
-        ((bytes[offset + 3] ?? 0) << 22)) >>>
+        (readU8(bytes, offset + 1) << 6) |
+        (readU8(bytes, offset + 2) << 14) |
+        (readU8(bytes, offset + 3) << 22)) >>>
       0
     return { value: v, size: 4 }
   }
@@ -152,7 +176,30 @@ function readCompactLen(bytes: Uint8Array, offset: number): { value: number; siz
 
 /** Read a 32-byte AccountId at `offset` as 0x-prefixed hex. */
 function readAccountId(bytes: Uint8Array, offset: number): string {
+  assertRange(bytes, offset, 32)
   return u8aToHex(bytes.slice(offset, offset + 32))
+}
+
+/** Read a SCALE `bool` (a single 0/1 byte); any other value is a malformed payload. */
+function readBool(bytes: Uint8Array, offset: number): boolean {
+  const b = readU8(bytes, offset)
+  if (b > 1) throw new RangeError(`invalid bool byte ${b} at offset ${offset}`)
+  return b === 1
+}
+
+/** Read a SCALE `String` (compact length + bytes); non-printable bytes are dropped. */
+function readScaleString(
+  bytes: Uint8Array,
+  offset: number,
+): { value: string; size: number } {
+  const { value: len, size } = readCompactLen(bytes, offset)
+  assertRange(bytes, offset + size, len)
+  let out = ''
+  for (let i = 0; i < len; i++) {
+    const c = bytes[offset + size + i]
+    out += c >= 32 && c < 127 ? String.fromCharCode(c) : ''
+  }
+  return { value: out, size: size + len }
 }
 
 export type DecodedRouterSwap = {
@@ -173,11 +220,9 @@ export function decodeRouterSwap(payload: Uint8Array): DecodedRouterSwap | undef
     off += 16
     const amountOut = readU128LE(payload, off)
     off += 16
-    // SCALE compact length for the path Vec<AccountId>. For small vecs this is
-    // a single byte = len << 2.
-    const compact = payload[off]
-    const pathLen = compact >> 2
-    off += 1
+    // SCALE compact length for the path Vec<AccountId>.
+    const { value: pathLen, size: lenSize } = readCompactLen(payload, off)
+    off += lenSize
     const path: string[] = []
     for (let i = 0; i < pathLen; i++) {
       path.push(readAccountId(payload, off))
@@ -230,6 +275,24 @@ export function decodePairSwap(payload: Uint8Array): DecodedPairSwap | undefined
 export function pairSymbolFromTokens(a?: string, b?: string): string | undefined {
   if (!a || !b) return undefined
   return `${a.slice(0, 8)}.../${b.slice(0, 8)}...`
+}
+
+/** Order-independent key for a token pair: lowercase addresses, lower one first. */
+export function tokenKey(a: string, b: string): string {
+  const x = a.toLowerCase()
+  const y = b.toLowerCase()
+  return x <= y ? `${x}_${y}` : `${y}_${x}`
+}
+
+/**
+ * Pair symbol that does not depend on direction (A->B and B->A give the same
+ * value). Use for pools; `pairSymbolFromTokens` keeps base/quote order.
+ */
+export function canonicalPairSymbol(a?: string, b?: string): string | undefined {
+  if (!a || !b) return undefined
+  return a.toLowerCase() <= b.toLowerCase()
+    ? pairSymbolFromTokens(a, b)
+    : pairSymbolFromTokens(b, a)
 }
 
 // ── Non-swap event decoders ────────────────────────────────────
@@ -329,14 +392,8 @@ export function decodeVaultTrade(payload: Uint8Array): DecodedVaultTrade | undef
   try {
     let off = 1
     const leader = readAccountId(payload, off); off += 32
-    const { value: pairLen, size } = readCompactLen(payload, off); off += size
-    let pair = ''
-    for (let i = 0; i < pairLen; i++) {
-      const c = payload[off + i] ?? 0
-      pair += c >= 32 && c < 127 ? String.fromCharCode(c) : ''
-    }
-    off += pairLen
-    const sideByte = payload[off] ?? 0; off += 1
+    const { value: pair, size } = readScaleString(payload, off); off += size
+    const sideByte = readU8(payload, off); off += 1
     const side = sideByte === 0 ? 'BUY' : 'SELL'
     const amount = readU128LE(payload, off); off += 16
     const vaultEquityAfter = readU128LE(payload, off)
@@ -386,7 +443,7 @@ export function decodeTokenListed(payload: Uint8Array): DecodedTokenListed | und
     const owner = readAccountId(payload, off); off += 32
     const tokenAddress = readAccountId(payload, off); off += 32
     const pairAddress = readAccountId(payload, off); off += 32
-    const tier = payload[off] ?? 0; off += 1
+    const tier = readU8(payload, off); off += 1
     const lockId = readU64LE(payload, off)
     return { listingId, owner, tokenAddress, pairAddress, tier, lockId }
   } catch {
@@ -433,7 +490,7 @@ export function decodeLiquidityLocked(payload: Uint8Array): DecodedLiquidityLock
     const pairAddress = readAccountId(payload, off); off += 32
     const lpAmount = readU128LE(payload, off); off += 16
     const unlockTimestamp = readU64LE(payload, off); off += 8
-    const tier = payload[off] ?? 0
+    const tier = readU8(payload, off)
     return { lockId, owner, pairAddress, lpAmount, unlockTimestamp, tier }
   } catch {
     return undefined
@@ -577,25 +634,181 @@ export function decodeTradeSettled(payload: Uint8Array): DecodedTradeSettled | u
   }
 }
 
-// ── Label guard ────────────────────────────────────────────────
-//
-// EVERY mapping handler is wired to the same `contracts.ContractEmitted`
-// filter in project.yaml, so each handler fires for EVERY contract event in a
-// block — not just its own. Without discrimination each handler decodes the
-// wrong payload (`event.data.toJSON()` yields the pallet-level array, so all
-// inner ink! fields are `undefined`) and persists a zeroed/garbage row.
-//
-// `labelGuard` resolves a `ContractEmitted` event to its raw parts and returns
-// it ONLY when the ink! string topic matches one of the handler's accepted
-// labels. Handlers call it as the first statement and bail out (`return`) on
-// `undefined`, so they no longer pollute their table with rows from foreign
-// events. Labels follow the ink! `<ContractStruct>::<EventStruct>` convention,
-// verified against live on-chain events.
-export function labelGuard(
-  event: SubstrateEvent,
-  accepted: string[],
-): ContractEmittedRaw | undefined {
-  const raw = readContractEmitted(event)
-  if (!raw || !accepted.includes(raw.label)) return undefined
-  return raw
+// ── Factory / governance / funding decoders ────────────────────
+
+export type DecodedPairCreated = {
+  token0: string
+  token1: string
+  pair: string
+  length: bigint
 }
+
+/** Decode FactoryContract::PairCreated (all fields, topics included). */
+export function decodePairCreated(payload: Uint8Array): DecodedPairCreated | undefined {
+  try {
+    let off = 1
+    const token0 = readAccountId(payload, off); off += 32
+    const token1 = readAccountId(payload, off); off += 32
+    const pair = readAccountId(payload, off); off += 32
+    const length = readU64LE(payload, off)
+    return { token0, token1, pair, length }
+  } catch {
+    return undefined
+  }
+}
+
+export type DecodedProposalCreated = {
+  proposalId: bigint
+  proposer: string
+  projectName: string
+  tokenAddress: string
+  votingDeadline: bigint
+}
+
+/** Decode StakingContract::ProposalCreated. */
+export function decodeProposalCreated(payload: Uint8Array): DecodedProposalCreated | undefined {
+  try {
+    let off = 1
+    const proposalId = readU32LE(payload, off); off += 4
+    const proposer = readAccountId(payload, off); off += 32
+    const { value: projectName, size } = readScaleString(payload, off); off += size
+    const tokenAddress = readAccountId(payload, off); off += 32
+    const votingDeadline = readU64LE(payload, off)
+    return { proposalId, proposer, projectName, tokenAddress, votingDeadline }
+  } catch {
+    return undefined
+  }
+}
+
+export type DecodedVoted = {
+  proposalId: bigint
+  voter: string
+  votePower: bigint
+  inFavor: boolean
+}
+
+/** Decode StakingContract::Voted. */
+export function decodeVoted(payload: Uint8Array): DecodedVoted | undefined {
+  try {
+    let off = 1
+    const proposalId = readU32LE(payload, off); off += 4
+    const voter = readAccountId(payload, off); off += 32
+    const votePower = readU128LE(payload, off); off += 16
+    const inFavor = readBool(payload, off)
+    return { proposalId, voter, votePower, inFavor }
+  } catch {
+    return undefined
+  }
+}
+
+export type DecodedProposalExecuted = {
+  proposalId: bigint
+  approved: boolean
+  votesFor: bigint
+}
+
+/**
+ * Decode StakingContract::ProposalExecuted. Only the outcome and the votes-for
+ * tally are exposed; the remaining tally field is validated for presence but
+ * not interpreted (per-vote `Voted` events are the source for any other tally).
+ */
+export function decodeProposalExecuted(
+  payload: Uint8Array,
+): DecodedProposalExecuted | undefined {
+  try {
+    let off = 1
+    const proposalId = readU32LE(payload, off); off += 4
+    const approved = readBool(payload, off); off += 1
+    const votesFor = readU128LE(payload, off); off += 16
+    readU128LE(payload, off) // second tally field: present, intentionally unused
+    return { proposalId, approved, votesFor }
+  } catch {
+    return undefined
+  }
+}
+
+export type DecodedProposalQueued = {
+  proposalId: bigint
+  executionTime: bigint
+}
+
+/** Decode StakingContract::ProposalQueued. */
+export function decodeProposalQueued(payload: Uint8Array): DecodedProposalQueued | undefined {
+  try {
+    let off = 1
+    const proposalId = readU32LE(payload, off); off += 4
+    const executionTime = readU64LE(payload, off)
+    return { proposalId, executionTime }
+  } catch {
+    return undefined
+  }
+}
+
+export type DecodedTradingRewardsFunded = { amount: bigint }
+
+/** Decode StakingContract::TradingRewardsFunded. */
+export function decodeTradingRewardsFunded(
+  payload: Uint8Array,
+): DecodedTradingRewardsFunded | undefined {
+  try {
+    return { amount: readU128LE(payload, 1) }
+  } catch {
+    return undefined
+  }
+}
+
+export type DecodedApyRewardsFunded = { funder: string; amount: bigint }
+
+/** Decode StakingContract::ApyRewardsFunded. */
+export function decodeApyRewardsFunded(payload: Uint8Array): DecodedApyRewardsFunded | undefined {
+  try {
+    const funder = readAccountId(payload, 1)
+    const amount = readU128LE(payload, 33)
+    return { funder, amount }
+  } catch {
+    return undefined
+  }
+}
+
+export type DecodedTradingRewardsDistributed = { totalAmount: bigint; stakersCount: bigint }
+
+/** Decode StakingContract::TradingRewardsDistributed. */
+export function decodeTradingRewardsDistributed(
+  payload: Uint8Array,
+): DecodedTradingRewardsDistributed | undefined {
+  try {
+    const totalAmount = readU128LE(payload, 1)
+    const stakersCount = readU32LE(payload, 17)
+    return { totalAmount, stakersCount }
+  } catch {
+    return undefined
+  }
+}
+
+export type DecodedDistributionProgress = {
+  processedStakers: bigint
+  rewardsDistributed: bigint
+  startIndex: bigint
+  endIndex: bigint
+  isComplete: boolean
+}
+
+/** Decode StakingContract::TradingRewardsDistributionProgress. */
+export function decodeDistributionProgress(
+  payload: Uint8Array,
+): DecodedDistributionProgress | undefined {
+  try {
+    let off = 1
+    const processedStakers = readU32LE(payload, off); off += 4
+    const rewardsDistributed = readU32LE(payload, off); off += 4
+    const startIndex = readU32LE(payload, off); off += 4
+    const endIndex = readU32LE(payload, off); off += 4
+    const isComplete = readBool(payload, off)
+    return { processedStakers, rewardsDistributed, startIndex, endIndex, isComplete }
+  } catch {
+    return undefined
+  }
+}
+
+// Event acceptance (label + emitting-contract allowlist) lives in
+// ./allowlist.ts: every handler must go through `acceptContractEvent`.
