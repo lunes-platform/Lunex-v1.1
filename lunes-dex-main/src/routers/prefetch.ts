@@ -9,6 +9,9 @@
 //
 // Keep the keys in sync with the menu items in pages/header/index.tsx.
 
+import { FEATURE_FLAGS, type FeatureFlags } from '../config/featureFlags'
+import { isPathEnabled } from './routeModes'
+
 type Prefetcher = () => Promise<unknown>
 
 const prefetchers: Record<string, Prefetcher> = {
@@ -36,12 +39,17 @@ const prefetched = new Set<string>()
 
 /**
  * Prefetch the lazy chunk for a route path. Safe to call on every hover —
- * no-ops for unknown paths and only triggers the import once per path.
+ * no-ops for unknown or disabled-mode paths and only triggers the import once per path.
  * Failures are swallowed: prefetch is a best-effort optimisation and must
  * never break navigation.
  */
-export const prefetchRoute = (path: string): void => {
+export const prefetchRoute = (
+  path: string,
+  flags: FeatureFlags = FEATURE_FLAGS
+): void => {
   if (prefetched.has(path)) return
+  // A disabled mode's chunk is never requested.
+  if (!isPathEnabled(path, flags)) return
   const load = prefetchers[path]
   if (!load) return
   prefetched.add(path)

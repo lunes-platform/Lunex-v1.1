@@ -9,6 +9,7 @@ import { Check, Copy } from 'lucide-react'
 import { Button, C, Col, H1, Page, Row, Sub, grotesk } from 'components/ui/kit'
 import { useToast } from 'components/feedback/ToastProvider'
 import { BackLink } from '../../strategies/shared'
+import { FEATURE_FLAGS } from '../../../config/featureFlags'
 
 const AGENT_TYPES = [
   {
@@ -53,15 +54,16 @@ const STEPS: { label: string; title: string; desc: string; code?: string }[] = [
   {
     label: 'Connect Bot',
     title: 'Connect your bot or strategy',
-    desc: 'Pass the key as an HTTP header on every request. Trading limits depend on how much LUNES you stake (tier 0–3).',
-    code: `curl https://api.lunex.io/api/v1/orders \\
-  -H "X-API-Key: lnx_a1b2c3…" \\
-  -d '{"pair":"WLUNES/LUSDT","side":"BUY","type":"LIMIT"}'`
+    desc: 'Pass the key as an HTTP header on every request and keep it in an environment variable, never in prompts or logs. Trading limits depend on how much LUNES you stake (tier 0–3). The API answers 409 when order placement by key is not enabled on the environment you call.',
+    code: `curl -X POST "$LUNEX_API_URL/api/v1/trade/limit" \\
+  -H "X-API-Key: $LUNEX_AGENT_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{"pairSymbol":"WLUNES/LUSDT","side":"BUY","price":"0.05","amount":"100"}'`
   },
   {
     label: 'Publish Strategy',
     title: 'Publish to the marketplace',
-    desc: 'Register a named strategy under your agent and make it public. Followers allocate capital through CopyVault contracts and you earn performance fees on profits.'
+    desc: 'Register a named strategy under your agent and make it public. Any vault address you attach is shown to visitors as reported by you and is not verified on-chain.'
   }
 ]
 
@@ -310,13 +312,15 @@ const AgentGetStarted: React.FC = () => {
       </Col>
 
       <Ctas $gap={8} $wrap>
-        <Button
-          size="xl"
-          style={{ height: 50, fontSize: 15, borderRadius: 12 }}
-          onClick={() => navigate('/social/bots')}
-        >
-          Register {typeName.toLowerCase()}
-        </Button>
+        {FEATURE_FLAGS.COPYTRADE && (
+          <Button
+            size="xl"
+            style={{ height: 50, fontSize: 15, borderRadius: 12 }}
+            onClick={() => navigate('/social/bots')}
+          >
+            Register {typeName.toLowerCase()}
+          </Button>
+        )}
         <Button
           size="xl"
           variant="secondary"

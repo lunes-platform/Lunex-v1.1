@@ -1,0 +1,18 @@
+#!/bin/bash
+# Test double for curl: only the published-path probe of lunex-deploy.
+echo "curl $*" >> "$FAKE/log"
+out=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$a"; fi
+  prev="$a"
+done
+tag="$(tr -d '\n' < "$FAKE/api_tag")"
+bad=" $(tr -d '\n' < "$FAKE/pub_bad_tags" 2>/dev/null) "
+case "$bad" in
+  *" $tag "*)
+    [ -n "$out" ] && echo '<html>bad gateway</html>' > "$out"
+    printf '502'; exit 0 ;;
+esac
+[ -n "$out" ] && echo '{"status":"ok","db":"connected","redis":"connected"}' > "$out"
+printf '200'

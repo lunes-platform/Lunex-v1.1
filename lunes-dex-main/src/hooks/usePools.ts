@@ -2,12 +2,16 @@
  * usePools Hook
  * Fetches real liquidity pool data from deployed ink! contracts via factory discovery.
  * Queries factory.allPairsLength() + factory.allPairs(i) to get only real deployed pairs.
+ *
+ * Only provable figures are reported: reserves, TVL (priced through curated
+ * token addresses) and positions. Volume, fees and APR have no reliable
+ * source yet and are null (rendered as an em dash), never zero.
  */
 
 import { useState, useEffect, useCallback, useMemo } from 'react'
 import { useSDK } from '../context/SDKContext'
 import { contractService } from '../services/contractService'
-import { CONTRACTS, TOKENS } from '../config/contracts'
+import { CONTRACTS, NETWORK, TOKENS } from '../config/contracts'
 
 export interface Pool {
   id: string
@@ -30,10 +34,16 @@ export interface Pool {
   reserve1: string
   totalSupply: string
   fee: string
-  liquidity: number // USD value
-  volume24h: number
-  fees24h: number
-  apr: number
+  /** TVL in USD; 0 when no side has a USD price — read `tvlUsd` to tell. */
+  liquidity: number
+  /** TVL in USD, or null when no side has a USD reference price. */
+  tvlUsd: number | null
+  /** No reliable AMM volume source exists yet: always null (shown as "—"). */
+  volume24h: number | null
+  fees24h: number | null
+  apr: number | null
+  /** Both tokens come from the curated token config. */
+  verified: boolean
   userLiquidity?: string
 }
 
@@ -42,7 +52,7 @@ export interface PoolPosition {
   pairAddress: string
   lpBalance: string // raw LP token units
   share: number // % of the pool's LP supply
-  valueUsd: number // share × TVL (0 when the pool has no USD price)
+  valueUsd: number | null // share × TVL (null when the pool has no USD price)
 }
 
 export interface KnownToken {
@@ -106,37 +116,85 @@ export const LIQUIDITY_TOKENS: KnownToken[] = Object.entries(TOKEN_META).map(
   ([address, meta]) => ({ address, ...meta })
 )
 
-// LUSDT address for TVL calculation (the USD quote token)
-const LUSDT_ADDRESS = TOKENS.LUSDT.toLowerCase()
-const LUSDT_DECIMALS = 6
-
-const SPOT_API = process.env.REACT_APP_SPOT_API_URL || 'http://localhost:4000'
-
-// Fetch the spot-api pair list once per refresh (24h volume source)
-async function fetchSpotPairs(): Promise<any[]> {
-  try {
-    const res = await fetch(`${SPOT_API}/api/v1/pairs`)
-    if (!res.ok) return []
-    const data = await res.json()
-    return Array.isArray(data) ? data : (data.pairs ?? [])
-  } catch {
-    return []
-  }
+/** Lower-cased addresses of the curated tokens (the only ones that may carry
+ *  a USD price) and of the USD quote token. */
+const CURATED_ADDRESSES = new Set(
+  Object.keys(TOKEN_META).map(a => a.toLowerCase())
+)
+const USD_ADDRESS = (TOKENS.LUSDT || '').toLowerCase()
+/** Curated symbol of an address, from the config (never self-declared). */
+const curatedSymbol = (address: string): string | undefined => {
+  const key = Object.keys(TOKEN_META).find(
+    k => k.toLowerCase() === address.toLowerCase()
+  )
+  return key ? TOKEN_META[key].symbol : undefined
 }
 
-// 24h volume for a pair symbol from the spot-api pair list
-function volume24hFor(pairs: any[], sym0: string, sym1: string): number {
-  try {
-    const candidates = [`${sym0}/${sym1}`, `${sym1}/${sym0}`]
-    const pair = pairs.find(
-      (p: any) =>
-        candidates.includes(p.symbol) ||
-        candidates.includes(`${String(p.baseAsset)}/${String(p.quoteAsset)}`)
-    )
-    return Number(pair?.volume24h ?? pair?.quoteVolume24h ?? 0)
-  } catch {
-    return 0
+type PricedPool = {
+  token0: { address: string; decimals: number }
+  token1: { address: string; decimals: number }
+  reserve0: string
+  reserve1: string
+}
+
+const human = (raw: string, decimals: number) =>
+  Number(raw) / Math.pow(10, decimals)
+
+/**
+ * USD price per token, keyed by lower-cased ADDRESS. Only curated tokens are
+ * priced: first from pools quoted in the USD token, then (second pass) from
+ * pools against an already-priced curated token. A token that merely calls
+ * itself LUSDT/WLUNES gets no price and cannot move anyone else's.
+ */
+export const derivePricesByAddress = (
+  pools: PricedPool[],
+  curated: Set<string>,
+  usdAddress: string
+): Record<string, number> => {
+  const out: Record<string, number> = {}
+  if (!usdAddress) return out
+  out[usdAddress] = 1
+  const price = (pool: PricedPool, onlyUsd: boolean) => {
+    const a0 = pool.token0.address.toLowerCase()
+    const a1 = pool.token1.address.toLowerCase()
+    if (onlyUsd && a0 !== usdAddress && a1 !== usdAddress) return false
+    const r0 = human(pool.reserve0, pool.token0.decimals)
+    const r1 = human(pool.reserve1, pool.token1.decimals)
+    if (!(r0 > 0 && r1 > 0)) return false
+    if (out[a0] !== undefined && out[a1] === undefined && curated.has(a1)) {
+      out[a1] = (out[a0] * r0) / r1
+      return true
+    }
+    if (out[a1] !== undefined && out[a0] === undefined && curated.has(a0)) {
+      out[a0] = (out[a1] * r1) / r0
+      return true
+    }
+    return false
   }
+  pools.forEach(p => price(p, true))
+  for (let i = 0, changed = true; changed && i <= pools.length; i++) {
+    changed = false
+    pools.forEach(p => {
+      if (price(p, false)) changed = true
+    })
+  }
+  return out
+}
+
+/** TVL = 2 × the value of a side with a USD price; null when neither has. */
+const tvlFor = (
+  pool: PricedPool,
+  prices: Record<string, number>
+): number | null => {
+  const p0 = prices[pool.token0.address.toLowerCase()]
+  if (p0 !== undefined) {
+    return 2 * human(pool.reserve0, pool.token0.decimals) * p0
+  }
+  const p1 = prices[pool.token1.address.toLowerCase()]
+  if (p1 !== undefined) {
+    return 2 * human(pool.reserve1, pool.token1.decimals) * p1
+  }
+  return null
 }
 
 async function resolveTokenMeta(address: string): Promise<TokenMeta> {
@@ -169,9 +227,7 @@ export const usePools = () => {
     try {
       // Connect to blockchain if needed
       if (!contractService.getIsConnected()) {
-        const network = (process.env.REACT_APP_NETWORK || 'testnet') as
-          'testnet' | 'mainnet'
-        const ok = await contractService.connect(network)
+        const ok = await contractService.connect(NETWORK.name)
         if (!ok) throw new Error('Cannot connect to blockchain')
       }
 
@@ -181,6 +237,7 @@ export const usePools = () => {
       const wnativeAddr = CONTRACTS.WNATIVE
       if (!factoryAddr || !routerAddr || !wnativeAddr) {
         setPools([])
+        setError('Contracts are not configured for this build.')
         return
       }
       contractService.setContracts({
@@ -196,8 +253,6 @@ export const usePools = () => {
         setPools([])
         return
       }
-
-      const spotPairs = await fetchSpotPairs()
 
       // Step 2 — get all pair addresses
       const pairAddresses = await Promise.all(
@@ -240,27 +295,6 @@ export const usePools = () => {
             tokenInfo(token1Addr)
           ])
 
-          // TVL = 2 × LUSDT reserve (AMM: equal value on both sides)
-          const token0IsLusdt = token0Addr.toLowerCase() === LUSDT_ADDRESS
-          const token1IsLusdt = token1Addr.toLowerCase() === LUSDT_ADDRESS
-
-          let tvl = 0
-          if (token0IsLusdt) {
-            tvl = 2 * (Number(reserves.reserve0) / Math.pow(10, LUSDT_DECIMALS))
-          } else if (token1IsLusdt) {
-            tvl = 2 * (Number(reserves.reserve1) / Math.pow(10, LUSDT_DECIMALS))
-          }
-          // If neither token is LUSDT, TVL remains 0 (no USD price available)
-
-          const volume24h = volume24hFor(
-            spotPairs,
-            tok0Meta.symbol,
-            tok1Meta.symbol
-          )
-          // LPs earn 0.3% of the 0.5% swap fee (0.1% protocol, 0.1% stakers)
-          const fees24h = volume24h * 0.003
-          const apr = tvl > 0 ? ((fees24h * 365) / tvl) * 100 : 0
-
           const pool: Pool = {
             id: String(idx + 1),
             pairAddress,
@@ -270,10 +304,15 @@ export const usePools = () => {
             reserve1: reserves.reserve1,
             totalSupply: totalSupplyRaw,
             fee: '0.5%',
-            liquidity: tvl,
-            volume24h,
-            fees24h,
-            apr
+            // priced below, once every pool is known (second pass)
+            liquidity: 0,
+            tvlUsd: null,
+            volume24h: null,
+            fees24h: null,
+            apr: null,
+            verified:
+              CURATED_ADDRESSES.has(token0Addr.toLowerCase()) &&
+              CURATED_ADDRESSES.has(token1Addr.toLowerCase())
           }
           return pool
         })
@@ -287,7 +326,18 @@ export const usePools = () => {
         .map(r => r.value)
         .filter((p): p is Pool => p !== null)
 
-      setPools(fetched)
+      // Second pass: TVL needs the USD prices derived from all pools.
+      const priced = derivePricesByAddress(
+        fetched,
+        CURATED_ADDRESSES,
+        USD_ADDRESS
+      )
+      const withTvl = fetched.map(p => {
+        const tvl = tvlFor(p, priced)
+        return { ...p, tvlUsd: tvl, liquidity: tvl ?? 0 }
+      })
+
+      setPools(withTvl)
       if (results.some(result => result.status === 'rejected')) {
         setError('Some pool data is unavailable. Please refresh.')
       }
@@ -349,7 +399,8 @@ export const usePools = () => {
             pairAddress: pool.pairAddress,
             lpBalance: lpBig.toString(),
             share,
-            valueUsd: (pool.liquidity * share) / 100
+            valueUsd:
+              pool.tvlUsd === null ? null : (pool.tvlUsd * share) / 100
           }
           return pos
         })
@@ -368,18 +419,21 @@ export const usePools = () => {
     fetchPositions()
   }, [fetchPositions])
 
-  // USD price per token symbol, derived from pools quoted in LUSDT
+  // USD price per token ADDRESS (lower-cased), curated tokens only
+  const pricesByAddress = useMemo(
+    () => derivePricesByAddress(pools, CURATED_ADDRESSES, USD_ADDRESS),
+    [pools]
+  )
+  // Same prices keyed by the CONFIGURED symbol (never a self-declared one),
+  // for selectors that only know symbols.
   const prices = useMemo(() => {
-    const out: Record<string, number> = { LUSDT: 1 }
-    pools.forEach(p => {
-      const r0 = Number(p.reserve0) / Math.pow(10, p.token0.decimals)
-      const r1 = Number(p.reserve1) / Math.pow(10, p.token1.decimals)
-      if (!(r0 > 0 && r1 > 0)) return
-      if (p.token1.symbol === 'LUSDT') out[p.token0.symbol] = r1 / r0
-      else if (p.token0.symbol === 'LUSDT') out[p.token1.symbol] = r0 / r1
+    const out: Record<string, number> = {}
+    Object.entries(pricesByAddress).forEach(([address, price]) => {
+      const sym = curatedSymbol(address)
+      if (sym) out[sym] = price
     })
     return out
-  }, [pools])
+  }, [pricesByAddress])
 
   return {
     pools,
@@ -390,7 +444,8 @@ export const usePools = () => {
     positions,
     positionsLoading,
     refreshPositions: fetchPositions,
-    prices
+    prices,
+    pricesByAddress
   }
 }
 

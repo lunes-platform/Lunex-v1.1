@@ -10,7 +10,6 @@ import { agentAuth, optionalAgentAuth } from '../middleware/agentAuth';
 import {
   getSignedAuthInput,
   verifyWalletActionSignature,
-  verifyWalletReadSignature,
 } from '../middleware/auth';
 import {
   readAuthSchema,
@@ -137,10 +136,14 @@ router.get(
 
       const input = { ...parsed.data };
 
-      // If agentId filter is set but the requester is NOT that agent, restrict to public+active
-      if (input.agentId && req.agent?.id !== input.agentId) {
+      // Only the owning agent may list non-public strategies (by agentId).
+      // Every other caller is limited to public strategies, and to active
+      // ones when filtering by someone else's agentId.
+      const isOwnListing =
+        input.agentId !== undefined && req.agent?.id === input.agentId;
+      if (!isOwnListing) {
         input.isPublic = true;
-        input.status = 'ACTIVE' as const;
+        if (input.agentId) input.status = 'ACTIVE' as const;
       }
 
       const result = await strategyService.listStrategies(input);

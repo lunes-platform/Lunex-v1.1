@@ -11,7 +11,7 @@
  */
 import request from 'supertest';
 import app from './testApp';
-import { buildSignedQuery } from './authTestUtils';
+import { buildSignedReadHeaders } from './authTestUtils';
 
 jest.mock('../../db', () => ({
   __esModule: true,
@@ -105,7 +105,8 @@ describe('Balances API E2E', () => {
 
       const res = await request(app)
         .get('/api/v1/balances')
-        .query(buildSignedQuery('address', ADDRESS));
+        .query({ address: ADDRESS })
+        .set(buildSignedReadHeaders());
 
       expect(res.status).toBe(401);
     });
@@ -118,7 +119,8 @@ describe('Balances API E2E', () => {
 
       const res = await request(app)
         .get('/api/v1/balances')
-        .query(buildSignedQuery('address', ADDRESS));
+        .query({ address: ADDRESS })
+        .set(buildSignedReadHeaders());
 
       expect(res.status).toBe(200);
       const usdt = res.body.balances.find(
@@ -138,7 +140,8 @@ describe('Balances API E2E', () => {
 
       const res = await request(app)
         .get('/api/v1/balances')
-        .query(buildSignedQuery('address', ADDRESS));
+        .query({ address: ADDRESS })
+        .set(buildSignedReadHeaders());
 
       expect(res.status).toBe(200);
       const usdt = res.body.balances.find(
@@ -162,7 +165,8 @@ describe('Balances API E2E', () => {
 
       const res = await request(app)
         .get('/api/v1/balances')
-        .query(buildSignedQuery('address', ADDRESS));
+        .query({ address: ADDRESS })
+        .set(buildSignedReadHeaders());
 
       expect(res.status).toBe(200);
       const usdt = res.body.balances.find(
@@ -183,7 +187,8 @@ describe('Balances API E2E', () => {
 
       const res = await request(app)
         .get('/api/v1/balances/LUNES')
-        .query(buildSignedQuery('address', ADDRESS));
+        .query({ address: ADDRESS })
+        .set(buildSignedReadHeaders());
 
       expect(res.status).toBe(200);
       expect(res.body.balance.token).toBe('LUNES');
@@ -201,7 +206,8 @@ describe('Balances API E2E', () => {
 
       const res = await request(app)
         .get('/api/v1/balances/NEW')
-        .query(buildSignedQuery('address', ADDRESS));
+        .query({ address: ADDRESS })
+        .set(buildSignedReadHeaders());
 
       expect(res.status).toBe(200);
       expect(res.body.balance).toEqual({

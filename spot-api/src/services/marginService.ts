@@ -47,6 +47,21 @@ const MAX_SAFE_INITIAL_LEVERAGE = Math.min(
   ) / 10,
 );
 
+// Plain decimals only (no exponent, sign, hex or blanks), within the
+// Decimal(36,18) columns that store them.
+const COLLATERAL_AMOUNT_PATTERN = /^\d{1,18}(\.\d{1,18})?$/;
+const LEVERAGE_PATTERN = /^\d{1,2}(\.\d{1,8})?$/;
+const LEDGER_SCALE = 18;
+// decimal.js rounds every operation to `precision` significant digits (20 by
+// default) — fewer than a Decimal(36,18) column holds. Ledger math runs on a
+// wider clone and is quantized to the column scale when written back.
+const Money = Decimal.clone({ precision: 80 });
+const MARK_PRICE_UNAVAILABLE_REASONS = new Set([
+  'CIRCUIT_BREAKER',
+  'MARK_PRICE_STALE',
+  'MARK_PRICE_UNAVAILABLE',
+]);
+
 type MarginAccountRecord = {
   id: string;
   address: string;
@@ -138,7 +153,91 @@ type FormattedMarginPosition = {
 };
 
 function toDecimal(value: number | string) {
-  return new Decimal(typeof value === 'number' ? value.toFixed(18) : value);
+  // Numbers go through their shortest round-trip form (0.1 stays 0.1): the
+  // binary expansion that Number#toFixed(18) exposes (0.100000000000000006)
+  // would show up as dust PnL once the ledger math is exact.
+  return new Decimal(
+    typeof value === 'number'
+      ? new Decimal(value).toFixed(LEDGER_SCALE)
+      : value,
+  );
+}
+
+function money(value: Decimal | number | string) {
+  return new Money(value.toString());
+}
+
+/** Quantizes a ledger value to the column scale (rounds down by default). */
+function toLedger(
+  value: Decimal,
+  rounding: Decimal.Rounding = Decimal.ROUND_DOWN,
+) {
+  return new Decimal(value.toFixed(LEDGER_SCALE, rounding));
+}
+
+function parseCollateralAmount(value: string) {
+  const amount = COLLATERAL_AMOUNT_PATTERN.test(value)
+    ? new Decimal(value)
+    : null;
+  if (!amount || !amount.gt(0)) {
+    throw ApiError.badRequest(
+      'Collateral amount must be positive (plain decimal, up to 18 integer and 18 fractional digits)',
+    );
+  }
+  return amount;
+}
+
+function parseLeverage(value: string) {
+  const leverage = LEVERAGE_PATTERN.test(value) ? new Decimal(value) : null;
+  if (
+    !leverage ||
+    leverage.lt(MIN_LEVERAGE) ||
+    leverage.gt(MAX_SAFE_INITIAL_LEVERAGE)
+  ) {
+    throw ApiError.badRequest(
+      `Leverage must be between ${MIN_LEVERAGE}x and ${MAX_SAFE_INITIAL_LEVERAGE.toFixed(
+        2,
+      )}x`,
+    );
+  }
+  return leverage;
+}
+
+function assertCollateralToken(account: MarginAccountRecord, token?: string) {
+  if (token && token !== account.collateralToken) {
+    throw new ApiError(
+      400,
+      'UNSUPPORTED_COLLATERAL_TOKEN',
+      `Margin collateral for this account must be ${account.collateralToken}`,
+    );
+  }
+}
+
+function positionNotFound() {
+  return new ApiError(
+    404,
+    'MARGIN_POSITION_NOT_FOUND',
+    'Margin position not found',
+  );
+}
+
+function positionNotOpen(message = 'Position is not open') {
+  return new ApiError(409, 'POSITION_NOT_OPEN', message);
+}
+
+function insufficientCollateral() {
+  return new ApiError(
+    409,
+    'INSUFFICIENT_COLLATERAL',
+    'Insufficient available collateral',
+  );
+}
+
+function isMarkPriceUnavailable(error: unknown) {
+  return (
+    error instanceof ApiError &&
+    MARK_PRICE_UNAVAILABLE_REASONS.has(String(error.details?.reason))
+  );
 }
 
 function getBpsDistance(a: number, b: number) {
@@ -185,17 +284,6 @@ function getBookMidReference(
     price: midPrice,
     source: 'BOOK_MID',
   };
-}
-
-function getPositionUnrealizedPnl(
-  side: string,
-  entryPrice: number,
-  markPrice: number,
-  quantity: number,
-) {
-  return side === 'BUY'
-    ? (markPrice - entryPrice) * quantity
-    : (entryPrice - markPrice) * quantity;
 }
 
 function getLiquidationPrice(
@@ -273,9 +361,17 @@ function recordPriceResolution(
   }
 }
 
-function recordPriceFailure(pairSymbol: string, reason: string, now: number) {
+function recordPriceFailure(
+  pairSymbol: string,
+  reason: string,
+  now: number,
+  countsTowardBlock = true,
+) {
   const previous = marginPriceMonitor.get(pairSymbol);
-  const consecutiveFailures = (previous?.consecutiveFailures ?? 0) + 1;
+  // Read-only refreshes (overview polling) are still reported as failures but
+  // never advance the streak that puts the pair under operational block.
+  const consecutiveFailures =
+    (previous?.consecutiveFailures ?? 0) + (countsTowardBlock ? 1 : 0);
   const next: MarginPriceMonitorState = {
     pairSymbol,
     status: 'UNHEALTHY',
@@ -317,7 +413,11 @@ function recordPriceFailure(pairSymbol: string, reason: string, now: number) {
 function assertPairNotOperationallyBlocked(pairSymbol: string) {
   const state = marginPriceMonitor.get(pairSymbol);
   if (state?.isOperationallyBlocked) {
-    throw new Error(getOperationalBlockError(pairSymbol));
+    throw new ApiError(
+      503,
+      'MARGIN_PAIR_BLOCKED',
+      getOperationalBlockError(pairSymbol),
+    );
   }
 }
 
@@ -350,6 +450,7 @@ async function resolveReferencePriceWithClient(
   client: Prisma.TransactionClient,
   pairId: string,
   pairSymbol: string,
+  countsTowardBlock = true,
 ): Promise<MarginPriceReference> {
   const now = Date.now();
 
@@ -418,6 +519,7 @@ async function resolveReferencePriceWithClient(
       pairSymbol,
       error instanceof Error ? error.message : String(error),
       now,
+      countsTowardBlock,
     );
     throw error;
   }
@@ -496,7 +598,13 @@ async function lockMarginAccount(
   const fresh = (await client.marginAccount.findUnique({
     where: { id: accountId },
   })) as MarginAccountRecord | null;
-  if (!fresh) throw new Error('Margin account not found');
+  if (!fresh) {
+    throw new ApiError(
+      404,
+      'MARGIN_ACCOUNT_NOT_FOUND',
+      'Margin account not found',
+    );
+  }
   return fresh;
 }
 
@@ -568,55 +676,95 @@ function formatPositionWithPriceMetadata(
   };
 }
 
-async function refreshPositionWithClient(
+/**
+ * Marks an OPEN position to the current safe mark price and returns the stored
+ * row. `metadata` is null when nothing was refreshed: the position was not
+ * OPEN, or it left OPEN (close/liquidation) between the caller's read and this
+ * write — the write is conditional on the status, so a final row is never
+ * overwritten and the caller gets it back as it is stored.
+ */
+async function refreshPositionRecord(
   client: Prisma.TransactionClient,
   position: MarginPositionRecord,
-): Promise<FormattedMarginPosition> {
+  countsTowardBlock = true,
+): Promise<{
+  record: MarginPositionRecord;
+  metadata: MarginPriceMetadata | null;
+}> {
   if (position.status !== 'OPEN') {
-    return formatPosition(position);
+    return { record: position, metadata: null };
   }
 
   const reference = await resolveReferencePriceWithClient(
     client,
     position.pairId,
     position.pairSymbol,
+    countsTowardBlock,
   );
-  const markPrice = reference.price;
   const metadata = toPriceMetadata(reference, Date.now());
-  const entryPrice = decimalToNumber(position.entryPrice);
-  const quantity = decimalToNumber(position.quantity);
-  const collateralAmount = decimalToNumber(position.collateralAmount);
-  const maintenanceMargin = decimalToNumber(position.maintenanceMargin);
-  const unrealizedPnl = getPositionUnrealizedPnl(
-    position.side,
-    entryPrice,
-    markPrice,
-    quantity,
+  const markPrice = toDecimal(reference.price);
+  const priceMove =
+    position.side === 'BUY'
+      ? money(markPrice).minus(money(position.entryPrice))
+      : money(position.entryPrice).minus(money(markPrice));
+  // Rounded toward -infinity: never credits more PnL than the exact value.
+  const unrealizedPnl = toLedger(
+    priceMove.times(money(position.quantity)),
+    Decimal.ROUND_FLOOR,
   );
   const liquidationPrice = getLiquidationPrice(
     position.side,
-    entryPrice,
-    collateralAmount,
-    maintenanceMargin,
-    quantity,
+    decimalToNumber(position.entryPrice),
+    decimalToNumber(position.collateralAmount),
+    decimalToNumber(position.maintenanceMargin),
+    decimalToNumber(position.quantity),
   );
 
-  const updated = (await client.marginPosition.update({
-    where: { id: position.id },
-    data: {
-      markPrice: toDecimal(markPrice),
-      unrealizedPnl: toDecimal(unrealizedPnl),
-      liquidationPrice: toDecimal(liquidationPrice),
-    },
-  })) as MarginPositionRecord;
+  try {
+    const updated = (await client.marginPosition.update({
+      where: { id: position.id, status: 'OPEN' },
+      data: {
+        markPrice,
+        unrealizedPnl,
+        liquidationPrice: toDecimal(liquidationPrice),
+      },
+    })) as MarginPositionRecord;
+    return { record: updated, metadata };
+  } catch (error: unknown) {
+    if (
+      !(error instanceof Prisma.PrismaClientKnownRequestError) ||
+      error.code !== 'P2025'
+    ) {
+      throw error;
+    }
+    const current = (await client.marginPosition.findUnique({
+      where: { id: position.id },
+    })) as MarginPositionRecord | null;
+    if (!current) throw error;
+    return { record: current, metadata: null };
+  }
+}
 
-  return formatPositionWithPriceMetadata(updated, metadata);
+async function refreshPositionWithClient(
+  client: Prisma.TransactionClient,
+  position: MarginPositionRecord,
+  countsTowardBlock = true,
+): Promise<FormattedMarginPosition> {
+  const { record, metadata } = await refreshPositionRecord(
+    client,
+    position,
+    countsTowardBlock,
+  );
+  return metadata
+    ? formatPositionWithPriceMetadata(record, metadata)
+    : formatPosition(record);
 }
 
 async function refreshPosition(
   position: MarginPositionRecord,
+  countsTowardBlock = true,
 ): Promise<FormattedMarginPosition> {
-  return refreshPositionWithClient(prisma, position);
+  return refreshPositionWithClient(prisma, position, countsTowardBlock);
 }
 
 async function getAccountRiskSnapshot(
@@ -633,9 +781,8 @@ async function getAccountRiskSnapshot(
 
   const refreshedOpenPositions = [];
   for (const position of openPositions) {
-    refreshedOpenPositions.push(
-      await refreshPositionWithClient(client, position),
-    );
+    const refreshed = await refreshPositionWithClient(client, position);
+    if (refreshed.status === 'OPEN') refreshedOpenPositions.push(refreshed);
   }
 
   const totalUnrealizedPnl = refreshedOpenPositions.reduce(
@@ -669,18 +816,30 @@ async function getAccountPositions(
 
   const formatted: FormattedMarginPosition[] = [];
   for (const position of positions) {
-    formatted.push(await refreshPosition(position));
+    try {
+      formatted.push(await refreshPosition(position, false));
+    } catch (error: unknown) {
+      // No safe mark right now: serve the last stored mark (no write, no
+      // markPriceMeta) instead of failing the whole overview. The gap is
+      // reported through risk.markPriceHealth.hasStaleMarks.
+      if (!isMarkPriceUnavailable(error)) throw error;
+      formatted.push(formatPosition(position));
+    }
   }
   return formatted;
 }
 
 function getOverviewPriceHealth(positions: FormattedMarginPosition[]) {
-  const openPositions = positions.filter(
-    (position) => position.status === 'OPEN' && position.markPriceMeta,
+  const allOpenPositions = positions.filter(
+    (position) => position.status === 'OPEN',
   );
-  if (openPositions.length === 0) {
+  if (allOpenPositions.length === 0) {
     return null;
   }
+  // Positions whose mark was refreshed by this read.
+  const openPositions = allOpenPositions.filter(
+    (position) => position.markPriceMeta,
+  );
 
   const latestObservedAt = openPositions.reduce((latest, position) => {
     const observedAt = position.markPriceMeta
@@ -707,7 +866,9 @@ function getOverviewPriceHealth(positions: FormattedMarginPosition[]) {
     latestObservedAt:
       latestObservedAt > 0 ? new Date(latestObservedAt).toISOString() : null,
     maxAgeMs,
-    hasStaleMarks: maxAgeMs > config.margin.markPriceMaxAgeMs,
+    hasStaleMarks:
+      openPositions.length < allOpenPositions.length ||
+      maxAgeMs > config.margin.markPriceMaxAgeMs,
   };
 }
 
@@ -851,9 +1012,7 @@ export const marginService = {
     amount: string;
     signature: string;
   }) {
-    const amount = parseFloat(input.amount);
-    if (!Number.isFinite(amount) || amount <= 0)
-      throw new Error('Collateral amount must be positive');
+    const amount = parseCollateralAmount(input.amount);
     assertUnprovenCollateralAllowed('deposit');
 
     const updated = await prisma.$transaction(async (tx) => {
@@ -863,11 +1022,12 @@ export const marginService = {
         input.address,
       );
       const account = await lockMarginAccount(txAny, created.id);
+      assertCollateralToken(account, input.token);
       // Atomic increment — never an absolute write from a prior read.
       const nextAccount = (await txAny.marginAccount.update({
         where: { id: account.id },
         data: {
-          collateralAvailable: { increment: new Decimal(input.amount) },
+          collateralAvailable: { increment: amount },
         },
       })) as MarginAccountRecord;
 
@@ -876,8 +1036,8 @@ export const marginService = {
           accountId: account.id,
           direction: 'DEPOSIT',
           status: 'CONFIRMED',
-          token: input.token || DEFAULT_COLLATERAL_TOKEN,
-          amount: new Decimal(input.amount),
+          token: account.collateralToken,
+          amount,
           signature: input.signature,
         },
       });
@@ -904,9 +1064,7 @@ export const marginService = {
     amount: string;
     signature: string;
   }) {
-    const amount = parseFloat(input.amount);
-    if (!Number.isFinite(amount) || amount <= 0)
-      throw new Error('Collateral amount must be positive');
+    const amount = parseCollateralAmount(input.amount);
     assertUnprovenCollateralAllowed('withdraw');
 
     const updated = await prisma.$transaction(async (tx) => {
@@ -916,17 +1074,21 @@ export const marginService = {
         input.address,
       );
       const account = await lockMarginAccount(txAny, created.id);
-      if (decimalToNumber(account.collateralAvailable) < amount) {
-        throw new Error('Insufficient available collateral');
+      assertCollateralToken(account, input.token);
+      if (new Decimal(account.collateralAvailable.toString()).lt(amount)) {
+        throw insufficientCollateral();
       }
 
       const riskSnapshot = await getAccountRiskSnapshot(txAny, account);
-      const postWithdrawalEquity = riskSnapshot.totalEquity - amount;
+      const postWithdrawalEquity =
+        riskSnapshot.totalEquity - decimalToNumber(amount);
       if (
         riskSnapshot.totalMaintenanceMargin > 0 &&
         postWithdrawalEquity <= riskSnapshot.totalMaintenanceMargin
       ) {
-        throw new Error(
+        throw new ApiError(
+          409,
+          'MARGIN_MAINTENANCE_BREACH',
           'Withdrawal would breach maintenance margin requirements',
         );
       }
@@ -934,7 +1096,7 @@ export const marginService = {
       // Conditional atomic debit: even if two withdrawals passed the checks
       // above, only one can take the balance below the amount.
       if (!(await debitAvailableCollateral(txAny, account.id, input.amount))) {
-        throw new Error('Insufficient available collateral');
+        throw insufficientCollateral();
       }
       const nextAccount = (await txAny.marginAccount.findUnique({
         where: { id: account.id },
@@ -945,8 +1107,8 @@ export const marginService = {
           accountId: account.id,
           direction: 'WITHDRAW',
           status: 'CONFIRMED',
-          token: input.token || DEFAULT_COLLATERAL_TOKEN,
-          amount: new Decimal(input.amount),
+          token: account.collateralToken,
+          amount,
           signature: input.signature,
         },
       });
@@ -975,22 +1137,14 @@ export const marginService = {
     leverage: string;
     signature: string;
   }) {
-    const collateralAmount = parseFloat(input.collateralAmount);
-    const leverage = parseFloat(input.leverage);
-
-    if (!Number.isFinite(collateralAmount) || collateralAmount <= 0) {
-      throw new Error('Collateral amount must be positive');
-    }
-
-    if (
-      !Number.isFinite(leverage) ||
-      leverage < MIN_LEVERAGE ||
-      leverage > MAX_SAFE_INITIAL_LEVERAGE
-    ) {
-      throw new Error(
-        `Leverage must be between ${MIN_LEVERAGE}x and ${MAX_SAFE_INITIAL_LEVERAGE.toFixed(
-          2,
-        )}x`,
+    const collateral = parseCollateralAmount(input.collateralAmount);
+    const leverage = parseLeverage(input.leverage);
+    // Dust positions cost a row + a mark refresh on every risk snapshot.
+    if (collateral.lt(new Decimal(config.margin.minPositionCollateral))) {
+      throw new ApiError(
+        400,
+        'MARGIN_COLLATERAL_TOO_SMALL',
+        `Position collateral must be at least ${config.margin.minPositionCollateral}`,
       );
     }
 
@@ -1005,7 +1159,11 @@ export const marginService = {
       where: { symbol: input.pairSymbol },
     });
     if (!pair || !pair.isActive) {
-      throw new Error(`Pair ${input.pairSymbol} not found or inactive`);
+      throw new ApiError(
+        404,
+        'PAIR_NOT_FOUND',
+        `Pair ${input.pairSymbol} not found or inactive`,
+      );
     }
 
     const entryPrice = (await resolveReferencePrice(pair.id, input.pairSymbol))
@@ -1019,30 +1177,65 @@ export const marginService = {
         input.address,
       );
       const account = await lockMarginAccount(txAny, created.id);
-      if (decimalToNumber(account.collateralAvailable) < collateralAmount) {
-        throw new Error('Insufficient available collateral');
+      if (new Decimal(account.collateralAvailable.toString()).lt(collateral)) {
+        throw insufficientCollateral();
       }
 
       const riskSnapshot = await getAccountRiskSnapshot(txAny, account);
-      const notional = collateralAmount * leverage;
-      const quantity = notional / entryPrice;
-      const borrowedAmount = Math.max(notional - collateralAmount, 0);
-      const maintenanceMargin = notional * MAINTENANCE_MARGIN_RATIO;
-      const initialHealthFactor =
-        maintenanceMargin > 0 ? collateralAmount / maintenanceMargin : null;
+      // Every open position is re-marked on each risk snapshot, so the count
+      // per account is bounded.
       if (
-        initialHealthFactor === null ||
-        initialHealthFactor <= MIN_OPEN_POSITION_HEALTH_FACTOR
+        riskSnapshot.positions.length >=
+        config.margin.maxOpenPositionsPerAccount
       ) {
-        throw new Error(
+        throw new ApiError(
+          409,
+          'MARGIN_POSITION_LIMIT',
+          `Open position limit reached (${config.margin.maxOpenPositionsPerAccount} per account)`,
+        );
+      }
+
+      const entry = toDecimal(entryPrice);
+      const notional = toLedger(money(collateral).times(money(leverage)));
+      const quantity = entry.gt(0)
+        ? toLedger(money(notional).div(money(entry)))
+        : new Decimal('0');
+      if (!quantity.gt(0)) {
+        throw new ApiError(
+          400,
+          'MARGIN_POSITION_TOO_SMALL',
+          'Position size is too small for the current mark price',
+        );
+      }
+      const borrowedAmount = toLedger(
+        Money.max(money(notional).minus(money(collateral)), 0),
+      );
+      // Rounded up: never understates the requirement.
+      const maintenanceMargin = toLedger(
+        money(notional).times(money(MAINTENANCE_MARGIN_RATIO)),
+        Decimal.ROUND_UP,
+      );
+      // Initial health factor (collateral / maintenance) must exceed the floor.
+      if (
+        !maintenanceMargin.gt(0) ||
+        money(collateral).lte(
+          money(maintenanceMargin).times(
+            money(MIN_OPEN_POSITION_HEALTH_FACTOR),
+          ),
+        )
+      ) {
+        throw ApiError.badRequest(
           'Requested leverage creates insufficient initial margin buffer',
         );
       }
 
       const postOpenMaintenanceMargin =
-        riskSnapshot.totalMaintenanceMargin + maintenanceMargin;
+        riskSnapshot.totalMaintenanceMargin +
+        decimalToNumber(maintenanceMargin);
       if (riskSnapshot.totalEquity <= postOpenMaintenanceMargin) {
-        throw new Error(
+        throw new ApiError(
+          409,
+          'INSUFFICIENT_MARGIN_EQUITY',
           'Insufficient account equity for requested margin exposure',
         );
       }
@@ -1050,9 +1243,9 @@ export const marginService = {
       const liquidationPrice = getLiquidationPrice(
         input.side,
         entryPrice,
-        collateralAmount,
-        maintenanceMargin,
-        quantity,
+        decimalToNumber(collateral),
+        decimalToNumber(maintenanceMargin),
+        decimalToNumber(quantity),
       );
 
       // Conditional atomic move available → locked.
@@ -1061,10 +1254,10 @@ export const marginService = {
         account.id,
         input.collateralAmount,
         {
-          collateralLocked: { increment: new Decimal(input.collateralAmount) },
+          collateralLocked: { increment: collateral },
         },
       );
-      if (!moved) throw new Error('Insufficient available collateral');
+      if (!moved) throw insufficientCollateral();
 
       return (await txAny.marginPosition.create({
         data: {
@@ -1073,14 +1266,14 @@ export const marginService = {
           pairSymbol: input.pairSymbol,
           side: input.side,
           status: 'OPEN',
-          collateralAmount: new Decimal(input.collateralAmount),
-          leverage: new Decimal(input.leverage),
-          notional: toDecimal(notional),
-          quantity: toDecimal(quantity),
-          entryPrice: toDecimal(entryPrice),
-          markPrice: toDecimal(entryPrice),
-          borrowedAmount: toDecimal(borrowedAmount),
-          maintenanceMargin: toDecimal(maintenanceMargin),
+          collateralAmount: collateral,
+          leverage,
+          notional,
+          quantity,
+          entryPrice: entry,
+          markPrice: entry,
+          borrowedAmount,
+          maintenanceMargin,
           liquidationPrice: toDecimal(liquidationPrice),
           unrealizedPnl: new Decimal('0'),
           realizedPnl: new Decimal('0'),
@@ -1102,16 +1295,18 @@ export const marginService = {
         include: { account: true },
       })) as MarginPositionRecord | null;
 
-      if (!position) throw new Error('Margin position not found');
+      if (!position) throw positionNotFound();
       if (!position.account || position.account.address !== address)
-        throw new Error('Not position owner');
-      if (position.status !== 'OPEN') throw new Error('Position is not open');
+        throw new ApiError(403, 'NOT_POSITION_OWNER', 'Not position owner');
+      if (position.status !== 'OPEN') throw positionNotOpen();
 
       const account = await lockMarginAccount(txAny, position.account.id);
-      const refreshed = await refreshPositionWithClient(txAny, position);
-      const netRelease = Math.max(
-        refreshed.collateralAmount + refreshed.unrealizedPnl,
-        0,
+      const { record } = await refreshPositionRecord(txAny, position);
+      // Closed or liquidated between the read above and the refresh.
+      if (record.status !== 'OPEN') throw positionNotOpen();
+      const pnl = toLedger(money(record.unrealizedPnl), Decimal.ROUND_FLOOR);
+      const netRelease = toLedger(
+        Money.max(money(record.collateralAmount).plus(money(pnl)), 0),
       );
 
       // Atomic claim OPEN → CLOSED (same CAS as liquidation): two concurrent
@@ -1121,22 +1316,22 @@ export const marginService = {
         where: { id: position.id, status: 'OPEN' },
         data: {
           status: 'CLOSED',
-          markPrice: toDecimal(refreshed.markPrice),
+          markPrice: new Decimal(record.markPrice.toString()),
           unrealizedPnl: new Decimal('0'),
-          realizedPnl: toDecimal(refreshed.unrealizedPnl),
+          realizedPnl: pnl,
           closedAt: new Date(),
         },
       });
-      if (claimed.count === 0) throw new Error('Position is not open');
+      if (claimed.count === 0) throw positionNotOpen();
 
       await txAny.marginAccount.update({
         where: { id: account.id },
         data: {
-          collateralAvailable: { increment: toDecimal(netRelease) },
+          collateralAvailable: { increment: netRelease },
           collateralLocked: {
             decrement: new Decimal(position.collateralAmount.toString()),
           },
-          totalRealizedPnl: { increment: toDecimal(refreshed.unrealizedPnl) },
+          totalRealizedPnl: { increment: pnl },
         },
       });
     });
@@ -1147,29 +1342,56 @@ export const marginService = {
   async liquidatePosition(positionId: string, liquidatorAddress: string) {
     let ownerAddress = '';
 
-    await prisma.$transaction(async (tx) => {
+    const liquidation = await prisma.$transaction(async (tx) => {
       const txAny = tx;
       const position = (await txAny.marginPosition.findUnique({
         where: { id: positionId },
         include: { account: true },
       })) as MarginPositionRecord | null;
 
-      if (!position) throw new Error('Margin position not found');
-      if (!position.account) throw new Error('Margin account not found');
-      if (position.status !== 'OPEN') throw new Error('Position is not open');
-
-      const refreshed = await refreshPositionWithClient(txAny, position);
-      if (!refreshed.isLiquidatable) {
-        throw new Error('Position is not liquidatable');
+      if (!position) throw positionNotFound();
+      if (!position.account) {
+        throw new ApiError(
+          404,
+          'MARGIN_ACCOUNT_NOT_FOUND',
+          'Margin account not found',
+        );
       }
+      if (position.status !== 'OPEN') throw positionNotOpen();
 
+      // Same lock order as close/open/withdraw — account row first, position
+      // row after — so a liquidation can never deadlock against them.
       const account = await lockMarginAccount(txAny, position.account.id);
       ownerAddress = account.address;
-      const penaltyAmount = Math.min(
-        refreshed.collateralAmount * LIQUIDATION_PENALTY_RATIO,
-        Math.max(refreshed.equity, 0),
+
+      const { record } = await refreshPositionRecord(txAny, position);
+      // Closed or liquidated between the read above and the refresh.
+      if (record.status !== 'OPEN') throw positionNotOpen();
+      const collateral = money(record.collateralAmount);
+      const pnl = money(record.unrealizedPnl);
+      const equity = collateral.plus(pnl);
+      if (equity.gt(money(record.maintenanceMargin))) {
+        throw new ApiError(
+          409,
+          'POSITION_NOT_LIQUIDATABLE',
+          'Position is not liquidatable',
+        );
+      }
+
+      const markPrice = new Decimal(record.markPrice.toString());
+      const penaltyAmount = toLedger(
+        Money.min(
+          collateral.times(money(LIQUIDATION_PENALTY_RATIO)),
+          Money.max(equity, 0),
+        ),
       );
-      const releasedCollateral = Math.max(refreshed.equity - penaltyAmount, 0);
+      const releasedCollateral = toLedger(
+        Money.max(equity.minus(money(penaltyAmount)), 0),
+      );
+      const realizedPnl = toLedger(
+        pnl.minus(money(penaltyAmount)),
+        Decimal.ROUND_FLOOR,
+      );
 
       // Atomic claim: only one liquidation can win this transition. Default
       // PostgreSQL READ COMMITTED would let two concurrent transactions both
@@ -1180,9 +1402,9 @@ export const marginService = {
         where: { id: position.id, status: 'OPEN' },
         data: {
           status: 'LIQUIDATED',
-          markPrice: toDecimal(refreshed.markPrice),
+          markPrice,
           unrealizedPnl: new Decimal('0'),
-          realizedPnl: toDecimal(refreshed.unrealizedPnl - penaltyAmount),
+          realizedPnl,
           closedAt: new Date(),
         },
       });
@@ -1191,7 +1413,7 @@ export const marginService = {
         // Lost the race — another transaction already liquidated this position.
         // Throwing rolls back the transaction (no double credit on the account
         // and no duplicate marginLiquidation record).
-        throw new Error('Position already liquidated');
+        throw positionNotOpen('Position already liquidated');
       }
 
       // Atomic increments/decrements (BE-06): an absolute write computed from
@@ -1199,13 +1421,11 @@ export const marginService = {
       await txAny.marginAccount.update({
         where: { id: account.id },
         data: {
-          collateralAvailable: { increment: toDecimal(releasedCollateral) },
+          collateralAvailable: { increment: releasedCollateral },
           collateralLocked: {
             decrement: new Decimal(position.collateralAmount.toString()),
           },
-          totalRealizedPnl: {
-            increment: toDecimal(refreshed.unrealizedPnl - penaltyAmount),
-          },
+          totalRealizedPnl: { increment: realizedPnl },
         },
       });
 
@@ -1213,14 +1433,27 @@ export const marginService = {
         data: {
           positionId: position.id,
           liquidatorAddress,
-          markPrice: toDecimal(refreshed.markPrice),
-          equityBefore: toDecimal(refreshed.equity),
-          penaltyAmount: toDecimal(penaltyAmount),
-          releasedCollateral: toDecimal(releasedCollateral),
+          markPrice,
+          equityBefore: toLedger(equity, Decimal.ROUND_FLOOR),
+          penaltyAmount,
+          releasedCollateral,
         },
       });
+
+      return {
+        positionId: position.id,
+        pairSymbol: record.pairSymbol,
+        status: 'LIQUIDATED' as const,
+        markPrice: decimalToNumber(markPrice),
+      };
     });
 
-    return await this.getOverview(ownerAddress);
+    // The owner liquidating their own position gets their overview back, like
+    // a close. Anyone else only learns the outcome for the position they
+    // named — never the owner's balances, PnL or other positions.
+    if (liquidatorAddress === ownerAddress) {
+      return await this.getOverview(ownerAddress);
+    }
+    return { liquidation };
   },
 };

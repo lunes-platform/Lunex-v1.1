@@ -1,0 +1,2 @@
+#!/bin/bash
+echo "$2:x:1000:1000::/home/$2:/bin/bash"

@@ -7,12 +7,12 @@ import {
   dateToIsoDate,
 } from './utils'
 import {
-  labelGuard,
   decodeVaultDeposited,
   decodeVaultWithdrawn,
   decodeVaultTrade,
   decodeVaultCircuitBreaker,
 } from './contractEvents'
+import { acceptContractEvent } from './allowlist'
 
 // ── Copy Vault: Deposited ──────────────────────────────────────
 export async function handleVaultDeposited(event: SubstrateEvent): Promise<void> {
@@ -22,8 +22,8 @@ export async function handleVaultDeposited(event: SubstrateEvent): Promise<void>
   const extrinsicHash = extrinsic?.extrinsic.hash.toString() ?? undefined
   const signer = extrinsic?.extrinsic.signer?.toString() ?? undefined
 
-  // Discriminate by ink! string topic; bail on any non-Deposited event.
-  const raw = labelGuard(event, ['CopyVault::Deposited'])
+  // Accept only the Deposited event of an allowlisted copy vault.
+  const raw = await acceptContractEvent(event, 'copyVault', ['CopyVault::Deposited'])
   if (!raw) return
 
   const decoded = decodeVaultDeposited(raw.payload)
@@ -75,8 +75,8 @@ export async function handleVaultWithdrawn(event: SubstrateEvent): Promise<void>
   const extrinsicHash = extrinsic?.extrinsic.hash.toString() ?? undefined
   const signer = extrinsic?.extrinsic.signer?.toString() ?? undefined
 
-  // Discriminate by ink! string topic; bail on any non-Withdrawn event.
-  const raw = labelGuard(event, ['CopyVault::Withdrawn'])
+  // Accept only the Withdrawn event of an allowlisted copy vault.
+  const raw = await acceptContractEvent(event, 'copyVault', ['CopyVault::Withdrawn'])
   if (!raw) return
 
   const decoded = decodeVaultWithdrawn(raw.payload)
@@ -128,8 +128,8 @@ export async function handleVaultTradeExecuted(event: SubstrateEvent): Promise<v
   const extrinsicHash = extrinsic?.extrinsic.hash.toString() ?? undefined
   const signer = extrinsic?.extrinsic.signer?.toString() ?? undefined
 
-  // Discriminate by ink! string topic; bail on any non-TradeExecuted event.
-  const raw = labelGuard(event, ['CopyVault::TradeExecuted'])
+  // Accept only the TradeExecuted event of an allowlisted copy vault.
+  const raw = await acceptContractEvent(event, 'copyVault', ['CopyVault::TradeExecuted'])
   if (!raw) return
 
   const decoded = decodeVaultTrade(raw.payload)
@@ -200,8 +200,10 @@ export async function handleVaultCircuitBreaker(event: SubstrateEvent): Promise<
   const extrinsicHash = extrinsic?.extrinsic.hash.toString() ?? undefined
   const signer = extrinsic?.extrinsic.signer?.toString() ?? undefined
 
-  // Discriminate by ink! string topic; bail on any non-CircuitBreaker event.
-  const raw = labelGuard(event, ['CopyVault::CircuitBreakerTriggered'])
+  // Accept only the CircuitBreakerTriggered event of an allowlisted copy vault.
+  const raw = await acceptContractEvent(event, 'copyVault', [
+    'CopyVault::CircuitBreakerTriggered',
+  ])
   if (!raw) return
 
   const decoded = decodeVaultCircuitBreaker(raw.payload)

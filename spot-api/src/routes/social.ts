@@ -4,7 +4,6 @@ import { socialAnalyticsService } from '../services/socialAnalyticsService';
 import {
   getSignedAuthInput,
   verifyWalletActionSignature,
-  verifyWalletReadSignature,
 } from '../middleware/auth';
 import {
   readAuthSchema,

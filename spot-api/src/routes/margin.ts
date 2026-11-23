@@ -7,11 +7,12 @@ import {
   MarginOpenPositionSchema,
   MarginClosePositionSchema,
   MarginLiquidatePositionSchema,
+  signedAddressFor,
+  ss58Address,
 } from '../utils/validation';
 import {
   getSignedAuthInput,
   verifyWalletActionSignature,
-  verifyWalletReadSignature,
 } from '../middleware/auth';
 import {
   readAuthSchema,
@@ -19,11 +20,28 @@ import {
 } from '../middleware/readSession';
 import { requireAdmin } from '../middleware/adminGuard';
 import { z } from 'zod';
+import { config } from '../config';
 
 const router = Router();
 
+// Backend kill-switch (MARGIN_ENABLED). The margin ledger has no on-chain
+// custody, so every user-facing route is refused before validation and before
+// a signature nonce is consumed. Admin price-health routes stay reachable.
+function requireMarginEnabled(
+  _req: Request,
+  res: Response,
+  next: NextFunction,
+) {
+  if (!config.margin.enabled) {
+    return res
+      .status(409)
+      .json({ error: 'Margin trading is disabled', code: 'MARGIN_DISABLED' });
+  }
+  next();
+}
+
 const MarginOverviewReadSchema = z.object({
-  address: z.string().min(8).max(128),
+  address: ss58Address,
   nonce: z.string().min(8),
   timestamp: z.coerce.number().int().positive(),
   signature: z.string().min(8),
@@ -31,7 +49,10 @@ const MarginOverviewReadSchema = z.object({
 
 // ─── Read ────────────────────────────────────────────────────────
 
-router.get('/', async (req: Request, res: Response, next: NextFunction) => {
+router.get(
+  '/',
+  requireMarginEnabled,
+  async (req: Request, res: Response, next: NextFunction) => {
   try {
     const parsed = readAuthSchema(req, MarginOverviewReadSchema).safeParse({
         ...req.query,
@@ -44,7 +65,8 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
     }
     const auth = await verifyWalletReadAccess(req, {
       action: 'margin.overview',
-      address: parsed.data.address,
+      // As sent: the signed `address:` line may be hex or another prefix.
+      address: signedAddressFor(req.query.address, parsed.data.address),
       nonce: parsed.data.nonce,
       timestamp: parsed.data.timestamp,
       signature: parsed.data.signature,
@@ -55,7 +77,8 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
   } catch (err) {
     next(err);
   }
-});
+  },
+);
 
 router.get(
   '/price-health',
@@ -101,6 +124,7 @@ router.post(
 
 router.post(
   '/collateral/deposit',
+  requireMarginEnabled,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const parsed = MarginCollateralSchema.safeParse(req.body);
@@ -112,6 +136,7 @@ router.post(
       const auth = await verifyWalletActionSignature({
         action: 'margin.collateral.deposit',
         address: parsed.data.address,
+        signedAddress: signedAddressFor(req.body?.address, parsed.data.address),
         nonce: parsed.data.nonce,
         timestamp: parsed.data.timestamp,
         signature: parsed.data.signature,
@@ -134,6 +159,7 @@ router.post(
 
 router.post(
   '/collateral/withdraw',
+  requireMarginEnabled,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const parsed = MarginCollateralSchema.safeParse(req.body);
@@ -145,6 +171,7 @@ router.post(
       const auth = await verifyWalletActionSignature({
         action: 'margin.collateral.withdraw',
         address: parsed.data.address,
+        signedAddress: signedAddressFor(req.body?.address, parsed.data.address),
         nonce: parsed.data.nonce,
         timestamp: parsed.data.timestamp,
         signature: parsed.data.signature,
@@ -169,6 +196,7 @@ router.post(
 
 router.post(
   '/positions',
+  requireMarginEnabled,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const parsed = MarginOpenPositionSchema.safeParse(req.body);
@@ -180,6 +208,7 @@ router.post(
       const auth = await verifyWalletActionSignature({
         action: 'margin.position.open',
         address: parsed.data.address,
+        signedAddress: signedAddressFor(req.body?.address, parsed.data.address),
         nonce: parsed.data.nonce,
         timestamp: parsed.data.timestamp,
         signature: parsed.data.signature,
@@ -209,6 +238,7 @@ router.post(
 
 router.post(
   '/positions/:id/close',
+  requireMarginEnabled,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const parsed = MarginClosePositionSchema.safeParse(req.body);
@@ -220,6 +250,7 @@ router.post(
       const auth = await verifyWalletActionSignature({
         action: 'margin.position.close',
         address: parsed.data.address,
+        signedAddress: signedAddressFor(req.body?.address, parsed.data.address),
         nonce: parsed.data.nonce,
         timestamp: parsed.data.timestamp,
         signature: parsed.data.signature,
@@ -240,6 +271,7 @@ router.post(
 
 router.post(
   '/positions/:id/liquidate',
+  requireMarginEnabled,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const parsed = MarginLiquidatePositionSchema.safeParse(req.body);
@@ -251,6 +283,10 @@ router.post(
       const auth = await verifyWalletActionSignature({
         action: 'margin.position.liquidate',
         address: parsed.data.liquidatorAddress,
+        signedAddress: signedAddressFor(
+          req.body?.liquidatorAddress,
+          parsed.data.liquidatorAddress,
+        ),
         nonce: parsed.data.nonce,
         timestamp: parsed.data.timestamp,
         signature: parsed.data.signature,

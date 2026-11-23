@@ -1,3 +1,5 @@
+import { decodeAddress } from '@polkadot/util-crypto';
+import { asymmetricBundleProblem } from './contractMetadata';
 import type { TrustProxySetting } from './trustProxy';
 
 type ProductionGuardConfig = {
@@ -30,6 +32,8 @@ type ProductionGuardConfig = {
     spotContractMetadataPath: string;
     nativeTokenAddress: string;
     factoryContractAddress: string;
+    listingManagerContractAddress?: string;
+    liquidityLockContractAddress?: string;
   };
   bridge: {
     adminSeed: string;
@@ -51,6 +55,19 @@ type ProductionGuardConfig = {
     rewardSplitValid: boolean;
     treasuryAddress: string;
     stakingContractAddress: string;
+  };
+  margin?: {
+    enabled: boolean;
+  };
+  subquery?: {
+    enabled: boolean;
+  };
+  // Asymmetric pair: the public /contract-bundle route serves bundlePath.
+  // allowedDir is for tests; it defaults to spot-api/abis.
+  asymmetric?: {
+    enabled: boolean;
+    bundlePath: string;
+    allowedDir?: string;
   };
 };
 
@@ -114,6 +131,29 @@ export function isLocalEndpoint(value: string) {
     value.includes('localhost') ||
     value.includes('0.0.0.0')
   );
+}
+
+// SS58 (prefix 42) of the all-zero AccountId — spot_settlement's
+// constants::ZERO_ADDRESS, the fixed on-chain sentinel for native LUNES.
+const ZERO_ACCOUNT_SS58 = '5C4hrfjw9DjXZTzV3MwzrrAr9P1MJhSrvWGWqi1eSuyUpnhM';
+
+/** True when `value` (SS58 with any prefix, or hex) is the all-zero AccountId. */
+export function isZeroAccountId(value: string) {
+  try {
+    const publicKey = decodeAddress(value.trim());
+    return publicKey.length === 32 && publicKey.every((byte) => byte === 0);
+  } catch {
+    return false;
+  }
+}
+
+/** True for an SS58 (any prefix) or 0x-hex 32-byte AccountId. */
+function isAccountId(value: string) {
+  try {
+    return decodeAddress(value.trim()).length === 32;
+  } catch {
+    return false;
+  }
 }
 
 export function collectProductionConfigErrors(config: ProductionGuardConfig) {
@@ -268,18 +308,71 @@ export function collectProductionConfigErrors(config: ProductionGuardConfig) {
   }
 
   // NATIVE_TOKEN_ADDRESS — the AccountId the spot_settlement contract uses to
-  // represent the native LUNES token. Without it, settlementService falls back
-  // to AccountId zero with only a log.warn — trades on LUNES pairs would be
-  // silently mismatched.
+  // represent the native LUNES token. The contract hardcodes that sentinel to
+  // the all-zero AccountId (constants::ZERO_ADDRESS), so any other value makes
+  // the backend read/settle LUNES under a key the contract never credits:
+  // every LUNES market stops working with no error pointing at the cause.
   if (!config.blockchain.nativeTokenAddress) {
     errors.push(
       'NATIVE_TOKEN_ADDRESS is required in production. ' +
-        'Set it to the sentinel AccountId used by spot_settlement for native LUNES.',
+        `Set it to the zero AccountId (${ZERO_ACCOUNT_SS58}), the sentinel used by spot_settlement for native LUNES.`,
+    );
+  } else if (!isZeroAccountId(config.blockchain.nativeTokenAddress)) {
+    errors.push(
+      `NATIVE_TOKEN_ADDRESS must be the zero AccountId (${ZERO_ACCOUNT_SS58} or 0x followed by 64 zeros): ` +
+        'spot_settlement hardcodes it as the native LUNES sentinel and it is not configurable on-chain.',
+    );
+  }
+
+  // Margin is an unbacked ledger: there is no on-chain margin custody, so the
+  // backend can neither prove a deposit nor release a withdrawal. It is only
+  // allowed where no real funds exist.
+  if (config.margin?.enabled) {
+    errors.push(
+      'MARGIN_ENABLED must not be true in production: margin has no on-chain custody (unbacked ledger). Leave it unset or false.',
     );
   }
 
   if (!config.blockchain.factoryContractAddress) {
     errors.push('FACTORY_CONTRACT_ADDRESS is required in production');
+  }
+
+  // Listing proofs come from SubQuery events and only count when emitted by
+  // the configured ListingManager / LiquidityLock contracts; without both
+  // addresses the verifier fails closed and every activation / unlock would
+  // answer 503 at request time instead of failing the boot.
+  if (config.subquery?.enabled) {
+    const listingContracts: Array<[string, string | undefined]> = [
+      [
+        'LISTING_MANAGER_CONTRACT_ADDRESS',
+        config.blockchain.listingManagerContractAddress,
+      ],
+      [
+        'LIQUIDITY_LOCK_CONTRACT_ADDRESS',
+        config.blockchain.liquidityLockContractAddress,
+      ],
+    ];
+    for (const [name, address] of listingContracts) {
+      if (!address?.trim()) {
+        errors.push(
+          `${name} is required in production when listing proofs are enabled (SUBQUERY_ENABLED)`,
+        );
+      } else if (!isAccountId(address)) {
+        errors.push(
+          `${name} must be a valid SS58 or 0x-hex contract address in production`,
+        );
+      }
+    }
+  }
+
+  // The bundle (wasm + metadata) is what clients instantiate the pair from;
+  // fail the boot instead of answering 503 at request time.
+  if (config.asymmetric?.enabled) {
+    const problem = asymmetricBundleProblem(
+      config.asymmetric.bundlePath,
+      config.asymmetric.allowedDir,
+    );
+    if (problem) errors.push(problem);
   }
 
   if (!config.redis.url) {

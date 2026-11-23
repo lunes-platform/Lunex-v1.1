@@ -17,19 +17,14 @@ export function buildSignedBody<T extends Record<string, unknown>>(
   };
 }
 
-export function buildSignedQuery(
-  addressField: string,
-  address: string,
-  fields: Record<string, string | number | undefined> = {},
-) {
+/** Signed-read proof for GET reads: carried in the X-Lunex-* headers, never in the URL. */
+export function buildSignedReadHeaders() {
   const timestamp = Date.now();
 
   return {
-    [addressField]: address,
-    ...fields,
-    nonce: `test-nonce-${timestamp}`,
-    timestamp,
-    signature: 'signed-payload',
+    'X-Lunex-Nonce': `test-nonce-${timestamp}`,
+    'X-Lunex-Timestamp': String(timestamp),
+    'X-Lunex-Signature': 'signed-payload',
   };
 }
 

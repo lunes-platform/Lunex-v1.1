@@ -288,12 +288,13 @@ const CreateStrategyModal: React.FC<Props> = ({
         <summary>Advanced</summary>
         <Col $gap={12}>
           <FieldLabel>
-            CopyVault contract (optional)
+            Vault address (optional, shown as you enter it; not verified
+            on-chain)
             <Mono
               value={form.vaultAddress}
               onChange={set('vaultAddress')}
-              placeholder="5… on-chain CopyVault address"
-              aria-label="CopyVault contract address"
+              placeholder="5… vault address"
+              aria-label="Vault address"
             />
           </FieldLabel>
           <Check>

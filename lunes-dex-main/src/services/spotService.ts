@@ -48,22 +48,25 @@ const SPOT_WS_URL = resolveSpotWsUrl(readEnvWsUrl(), SPOT_API_URL)
 // ─── Types ───
 
 // ─── Fee Split Model ───
-// Total fee collected on each trade is split between 4 beneficiaries.
-// Maker fee (limit orders): 0.1% → 50% Team | 30% Stakers | 20% Affiliates
-// Taker fee (market/stop):  0.25% → 40% Team | 30% Stakers | 20% Affiliates | 10% Treasury
+// The settlement contract (spot_settlement) credits the whole fee of every
+// trade to one fee account (`collected_fees`, withdrawn to the treasury).
+// Maker fee (limit orders): 0.1%. Taker fee (market/stop): 0.25%.
+// There is no per-trade split between team, stakers or affiliates: any
+// reward or commission programme is computed and paid separately by the
+// backend, from fee totals, when it is enabled. Shares must add up to 1.
 
 export const SPOT_FEE_SPLIT = {
   maker: {
-    team: 0.5,
-    stakers: 0.3,
-    affiliates: 0.2,
-    treasury: 0.0
+    team: 0,
+    stakers: 0,
+    affiliates: 0,
+    treasury: 1
   },
   taker: {
-    team: 0.4,
-    stakers: 0.3,
-    affiliates: 0.2,
-    treasury: 0.1
+    team: 0,
+    stakers: 0,
+    affiliates: 0,
+    treasury: 1
   }
 } as const
 

@@ -176,19 +176,10 @@ const ConfirmOrderModal: React.FC<{
           </Rows>
           <SplitLabel>Where the fee goes</SplitLabel>
           <Split>
-            {(
-              [
-                ['Team', split.team],
-                ['Stakers', split.stakers],
-                ['Affiliates', split.affiliates],
-                ['Treasury', split.treasury]
-              ] as Array<[string, number]>
-            ).map(([l, v]) => (
-              <SplitTile key={l}>
-                <span>{l}</span>
-                <span>{fmtAmt(v)}</span>
-              </SplitTile>
-            ))}
+            <SplitTile>
+              <span>Treasury</span>
+              <span>{fmtAmt(split.treasury)}</span>
+            </SplitTile>
           </Split>
           <Actions>
             <Button variant="secondary" size="lg" onClick={onClose}>

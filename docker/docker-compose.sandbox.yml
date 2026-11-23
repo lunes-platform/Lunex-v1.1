@@ -2,28 +2,48 @@
 # Lunex DEX — Sandbox Stack (Testnet)
 # Domain: lunex-sandbox.lunes.io
 #
-# Usage:
+# Usage (explicit and opt-in: nothing here starts without the `sandbox` profile):
 #   docker compose -f docker/docker-compose.prod.yml -f docker/docker-compose.sandbox.yml \
-#     --env-file docker/.env.prod --env-file docker/.env.sandbox up -d
+#     --env-file docker/.env.prod --env-file docker/.env.sandbox --profile sandbox up -d
 #
 # This file extends the production compose with sandbox-specific services.
 # The sandbox runs an independent API + Frontend + DB + Redis targeting testnet.
 #
-# Networking: every sandbox service joins the prod `internal_network` (so the
-# prod nginx can proxy lunex-sandbox.lunes.io / sandbox.lunes.io to them —
-# nginx resolves them at request time, see nginx.prod.conf). sandbox-api and
-# faucet also join `egress_network` (public wss RPC / Turnstile siteverify).
+# Networking: sandbox services live on their OWN networks (`sandbox_internal`,
+# internal: true, and `sandbox_egress` for the public wss RPC / Turnstile
+# siteverify). They are NOT attached to the production `internal_network` or
+# `egress_network`, so a compromised sandbox/faucet has no route to the
+# production Postgres/Redis/API. The only production service touched is nginx,
+# which joins `sandbox_internal` so it can proxy lunex-sandbox.lunes.io /
+# sandbox.lunes.io (resolved at request time, see nginx.prod.conf).
+#
+# Credentials are sandbox-only: the sandbox never falls back to the production
+# DB or Redis password (SANDBOX_REDIS_PASSWORD is required and must differ from
+# REDIS_PASSWORD).
 #
 # Faucet: needs a dedicated, funded treasury seed (FAUCET_SEED, no default —
 # //Alice and other dev seeds are refused with NODE_ENV=production). On this
 # --dev chain fund it once from //Alice by hand.
 # =============================================================================
 
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+
 services:
+  # ── Production nginx also reaches the sandbox network (proxy only) ──
+  nginx:
+    networks:
+      - sandbox_internal
+
   # ── Sandbox PostgreSQL ──
   sandbox-postgres:
-    image: postgres:15-alpine
+    <<: *hardening
+    profiles: ["sandbox"]
+    image: postgres:15.8-alpine
     restart: unless-stopped
+    mem_limit: 512m
+    cpus: 0.5
     environment:
       POSTGRES_DB: lunex_sandbox
       POSTGRES_USER: ${SANDBOX_DB_USER:-lunex_sandbox}
@@ -31,7 +51,7 @@ services:
     volumes:
       - sandbox-pgdata:/var/lib/postgresql/data
     networks:
-      - internal_network
+      - sandbox_internal
     healthcheck:
       test: [ "CMD-SHELL", "pg_isready -U ${SANDBOX_DB_USER:-lunex_sandbox}" ]
       interval: 10s
@@ -40,20 +60,25 @@ services:
 
   # ── Sandbox Redis ──
   sandbox-redis:
-    image: redis:7-alpine
+    <<: *hardening
+    profiles: ["sandbox"]
+    image: redis:7.2.5-alpine
     restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.5
     # IN-04: password + noeviction + AOF (nonces must survive restarts and
-    # never be evicted). Reuses REDIS_PASSWORD unless SANDBOX_REDIS_PASSWORD set.
+    # never be evicted). The password is sandbox-only: no fallback to the
+    # production REDIS_PASSWORD.
     command: >-
       redis-server
-      --requirepass ${SANDBOX_REDIS_PASSWORD:-${REDIS_PASSWORD:?Set REDIS_PASSWORD}}
+      --requirepass ${SANDBOX_REDIS_PASSWORD:?Set SANDBOX_REDIS_PASSWORD (sandbox-only, must differ from REDIS_PASSWORD)}
       --maxmemory 128mb
       --maxmemory-policy noeviction
       --appendonly yes
     environment:
-      REDISCLI_AUTH: ${SANDBOX_REDIS_PASSWORD:-${REDIS_PASSWORD}}
+      REDISCLI_AUTH: ${SANDBOX_REDIS_PASSWORD}
     networks:
-      - internal_network
+      - sandbox_internal
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 10s
@@ -62,11 +87,18 @@ services:
 
   # ── Sandbox Spot API (testnet) ──
   sandbox-api:
-    image: ${REGISTRY:-ghcr.io}/${IMAGE_PREFIX:-lunes-project/lunex}/api:${IMAGE_TAG:-latest}
+    <<: *hardening
+    profiles: ["sandbox"]
+    image: ${REGISTRY:-ghcr.io}/${IMAGE_PREFIX:-lunes-project/lunex}/api:${IMAGE_TAG:?Set IMAGE_TAG (immutable git sha of the api image)}
     build:
       context: ../spot-api
       dockerfile: ../docker/Dockerfile.api
     restart: unless-stopped
+    mem_limit: 768m
+    cpus: 1.0
+    pids_limit: 512
+    cap_drop:
+      - ALL
     depends_on:
       sandbox-postgres:
         condition: service_healthy
@@ -76,44 +108,58 @@ services:
       # spot-api only accepts exactly "production" outside dev/test
       # (productionGuards.ts) — "staging" refuses to boot.
       NODE_ENV: production
-      DATABASE_URL: postgresql://${SANDBOX_DB_USER:-lunex_sandbox}:${SANDBOX_DB_PASSWORD}@sandbox-postgres:5432/lunex_sandbox?schema=public
+      NODE_OPTIONS: --max-old-space-size=576
+      DATABASE_URL: postgresql://${SANDBOX_DB_USER:-lunex_sandbox}:${SANDBOX_DB_PASSWORD}@sandbox-postgres:5432/lunex_sandbox?schema=public&connection_limit=10
       PORT: 4010
       WS_PORT: 4011
+      # Listener for probes on the private network; never published.
+      INTERNAL_HTTP_PORT: ${SANDBOX_INTERNAL_HTTP_PORT:-4012}
       CORS_ALLOWED_ORIGINS: ${SANDBOX_CORS_ORIGINS:-https://lunex-sandbox.lunes.io}
       ALLOWED_WS_ORIGINS: ${SANDBOX_ALLOWED_WS_ORIGINS:-https://lunex-sandbox.lunes.io}
       # nginx overwrites X-Forwarded-For with $remote_addr → exactly 1 hop.
       TRUST_PROXY: "1"
       LUNES_WS_URL: ${SANDBOX_LUNES_WS_URL:-wss://sandbox.lunes.io/ws}
       RELAYER_SEED: ${SANDBOX_RELAYER_SEED:?Set SANDBOX_RELAYER_SEED}
-      BRIDGE_ADMIN_SEED: ${SANDBOX_BRIDGE_ADMIN_SEED:?Set SANDBOX_BRIDGE_ADMIN_SEED}
       # Settlement attestor — must differ from SANDBOX_RELAYER_SEED.
       ATTESTOR_SEED: ${SANDBOX_ATTESTOR_SEED:?Set SANDBOX_ATTESTOR_SEED}
+      # Explicit, required switches (no silent default that disables settlement).
+      SETTLEMENT_ENABLED: ${SANDBOX_SETTLEMENT_ENABLED:?Set SANDBOX_SETTLEMENT_ENABLED (true or false)}
+      VAULT_RECONCILIATION_ENABLED: ${SANDBOX_VAULT_RECONCILIATION_ENABLED:?Set SANDBOX_VAULT_RECONCILIATION_ENABLED (true or false)}
       # Wallet-signature binding; must equal sandbox-frontend REACT_APP_SIGNING_DOMAIN.
       SIGNING_DOMAIN: ${SANDBOX_SIGNING_DOMAIN:-lunex-sandbox.lunes.io}
       LUNES_GENESIS_HASH: ${SANDBOX_GENESIS_HASH:?Set SANDBOX_GENESIS_HASH (genesis of the sandbox chain)}
       PUBLIC_API_ORIGIN: ${SANDBOX_PUBLIC_API_ORIGIN:-https://lunex-sandbox.lunes.io}
-      REDIS_URL: redis://:${SANDBOX_REDIS_PASSWORD:-${REDIS_PASSWORD}}@sandbox-redis:6379
+      REDIS_URL: redis://:${SANDBOX_REDIS_PASSWORD}@sandbox-redis:6379
       SPOT_CONTRACT_ADDRESS: ${SANDBOX_SPOT_SETTLEMENT_CONTRACT:?Set SANDBOX_SPOT_SETTLEMENT_CONTRACT}
-      SPOT_CONTRACT_METADATA_PATH: ${SANDBOX_SPOT_CONTRACT_METADATA_PATH:-./abis/Spot.json}
+      SPOT_CONTRACT_METADATA_PATH: ${SANDBOX_SPOT_CONTRACT_METADATA_PATH:-./abis/SpotSettlement.json}
       FACTORY_CONTRACT_ADDRESS: ${SANDBOX_FACTORY_CONTRACT:?Set SANDBOX_FACTORY_CONTRACT}
       FACTORY_CONTRACT_METADATA_PATH: ${FACTORY_CONTRACT_METADATA_PATH:-./abis/Factory.json}
       NATIVE_TOKEN_ADDRESS: ${SANDBOX_NATIVE_TOKEN_ADDRESS:?Set SANDBOX_NATIVE_TOKEN_ADDRESS}
+      # Listing proofs are only valid for these contracts.
+      LISTING_MANAGER_CONTRACT_ADDRESS: ${SANDBOX_LISTING_MANAGER_CONTRACT:?Set SANDBOX_LISTING_MANAGER_CONTRACT}
+      LIQUIDITY_LOCK_CONTRACT_ADDRESS: ${SANDBOX_LIQUIDITY_LOCK_CONTRACT:?Set SANDBOX_LIQUIDITY_LOCK_CONTRACT}
       SOCIAL_ANALYTICS_ENABLED: "true"
       ADMIN_SECRET: ${ADMIN_SECRET:?Set ADMIN_SECRET}
       SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET}
     networks:
-      - internal_network
-      - egress_network
+      - sandbox_internal
+      - sandbox_egress
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4010/health || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:${SANDBOX_INTERNAL_HTTP_PORT:-4012}/health || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 5
       start_period: 30s
 
   # ── Sandbox Frontend DEX (testnet build) ──
+  # Own image name: the testnet, non-strict bundle must never share a
+  # repository:tag with the production frontend image.
   sandbox-frontend:
-    image: ${REGISTRY:-ghcr.io}/${IMAGE_PREFIX:-lunes-project/lunex}/frontend:${IMAGE_TAG:-latest}
+    <<: *hardening
+    profiles: ["sandbox"]
+    image: ${REGISTRY:-ghcr.io}/${IMAGE_PREFIX:-lunes-project/lunex}/frontend-sandbox:${IMAGE_TAG:?Set IMAGE_TAG (immutable git sha of the sandbox frontend image)}
+    mem_limit: 128m
+    cpus: 0.5
     build:
       context: ../lunes-dex-main
       dockerfile: ../docker/Dockerfile.frontend
@@ -132,8 +178,19 @@ services:
         REACT_APP_TOKEN_LETH: ${SANDBOX_LETH_ADDRESS:-}
         REACT_APP_TOKEN_GMC: ${SANDBOX_GMC_ADDRESS:-}
         REACT_APP_TOKEN_LUP: ${SANDBOX_LUP_ADDRESS:-}
-        REACT_APP_ENABLE_STAKING: "true"
-        REACT_APP_ENABLE_REWARDS: "true"
+        # Mode flags (feature-flag contract): explicit on every build. Unset means on;
+        # set SANDBOX_ENABLE_<MODE>=false to switch a mode off (operational kill switch).
+        REACT_APP_ENABLE_STAKING: ${SANDBOX_ENABLE_STAKING:-true}
+        REACT_APP_ENABLE_SPOT: ${SANDBOX_ENABLE_SPOT:-true}
+        REACT_APP_ENABLE_LISTING: ${SANDBOX_ENABLE_LISTING:-true}
+        REACT_APP_ENABLE_MARGIN: ${SANDBOX_ENABLE_MARGIN:-true}
+        REACT_APP_ENABLE_ASYMMETRIC: ${SANDBOX_ENABLE_ASYMMETRIC:-true}
+        REACT_APP_ENABLE_GOVERNANCE: ${SANDBOX_ENABLE_GOVERNANCE:-true}
+        REACT_APP_ENABLE_REWARDS: ${SANDBOX_ENABLE_REWARDS:-true}
+        REACT_APP_ENABLE_AFFILIATES: ${SANDBOX_ENABLE_AFFILIATES:-true}
+        REACT_APP_ENABLE_COPYTRADE: ${SANDBOX_ENABLE_COPYTRADE:-true}
+        REACT_APP_ENABLE_AGENTS: ${SANDBOX_ENABLE_AGENTS:-true}
+        REACT_APP_ENABLE_FAUCET: ${SANDBOX_ENABLE_FAUCET:-true}
         REACT_APP_DEV_MODE: "true"
         REACT_APP_RPC_TESTNET: ${SANDBOX_RPC_URL:-wss://sandbox.lunes.io/ws}
         REACT_APP_SPOT_WS_URL: ${SANDBOX_SPOT_WS_URL:-}
@@ -153,7 +210,7 @@ services:
         REACT_APP_FAUCET_URL: ${SANDBOX_FAUCET_URL:-https://sandbox.lunes.io}
         REACT_APP_TURNSTILE_SITE_KEY: ${SANDBOX_TURNSTILE_SITE_KEY:-${TURNSTILE_SITE_KEY:-}}
         REACT_APP_SENTRY_DSN: ${SANDBOX_FRONTEND_SENTRY_DSN:-}
-        REACT_APP_VERSION: ${IMAGE_TAG:-dev}
+        REACT_APP_VERSION: ${IMAGE_TAG}
         REACT_APP_MAINTENANCE: ${SANDBOX_MAINTENANCE:-false}
         REACT_APP_FEATURE_MARGIN: ${SANDBOX_FEATURE_MARGIN:-false}
         REACT_APP_NATIVE_EXISTENTIAL_DEPOSIT_LUNES: ${NATIVE_EXISTENTIAL_DEPOSIT_LUNES:-}
@@ -163,12 +220,18 @@ services:
       sandbox-api:
         condition: service_healthy
     networks:
-      - internal_network
+      - sandbox_internal
 
   # ── Lunes Testnet Node (blockchain — dev mode with Alice validator) ──
+  # `lunes-nightly` is an image built locally on the host (not pulled from a
+  # registry), so it cannot be digest-pinned here.
   lunes-testnet-node:
+    <<: *hardening
+    profiles: ["sandbox"]
     image: lunes-nightly:latest
     restart: unless-stopped
+    mem_limit: 1g
+    cpus: 1.0
     entrypoint: ["/usr/src/app/lunes-node"]
     command:
       - "--dev"
@@ -181,7 +244,7 @@ services:
     volumes:
       - testnet-chaindata:/data
     networks:
-      - internal_network
+      - sandbox_internal
     healthcheck:
       test: ["CMD-SHELL", "curl -sf -H 'Content-Type: application/json' -d '{\"id\":1,\"jsonrpc\":\"2.0\",\"method\":\"system_health\"}' http://localhost:9933/ || exit 1"]
       interval: 30s
@@ -193,10 +256,14 @@ services:
   # Served by the prod nginx at https://sandbox.lunes.io/faucet (page + POST)
   # and /faucet/* (config, status, assets). Config reference: faucet/.env.example.
   faucet:
+    <<: *hardening
+    profiles: ["sandbox"]
     build:
       context: ../faucet
       dockerfile: Dockerfile
     restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.5
     depends_on:
       lunes-testnet-node:
         condition: service_healthy
@@ -213,7 +280,7 @@ services:
       # nginx overwrites X-Forwarded-For with $remote_addr → exactly 1 hop.
       TRUST_PROXY: "1"
       # Persistent cooldowns/counters (replaces the old faucet-data volume).
-      REDIS_URL: redis://:${SANDBOX_REDIS_PASSWORD:-${REDIS_PASSWORD}}@sandbox-redis:6379
+      REDIS_URL: redis://:${SANDBOX_REDIS_PASSWORD}@sandbox-redis:6379
       FAUCET_REDIS_PREFIX: "faucet:"
       FAUCET_CORS_ORIGINS: ${SANDBOX_FAUCET_CORS_ORIGINS:-https://lunex-sandbox.lunes.io,https://sandbox.lunes.io}
       FAUCET_DRIP_AMOUNT: ${FAUCET_DRIP_AMOUNT:-1000000000000}
@@ -240,14 +307,22 @@ services:
       FAUCET_PUBLIC_WSS: ${SANDBOX_RPC_URL:-wss://sandbox.lunes.io/ws}
       FAUCET_PUBLIC_RPC: ${FAUCET_PUBLIC_RPC:-https://sandbox.lunes.io}
     networks:
-      - internal_network
-      - egress_network   # Turnstile siteverify (challenges.cloudflare.com)
+      - sandbox_internal
+      - sandbox_egress   # Turnstile siteverify (challenges.cloudflare.com)
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3333/health || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 5
       start_period: 30s
+
+networks:
+  # Sandbox-only networks: never shared with the production stack.
+  sandbox_internal:
+    driver: bridge
+    internal: true
+  sandbox_egress:
+    driver: bridge
 
 volumes:
   sandbox-pgdata:

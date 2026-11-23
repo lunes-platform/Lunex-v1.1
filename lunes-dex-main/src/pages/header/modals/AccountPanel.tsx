@@ -13,6 +13,7 @@ import { currentWallet } from './wallets'
 import { hasReadSession, readSessionFetch } from 'services/sessionService'
 import rewardsApi from 'services/rewardsService'
 import { useReadSession } from 'hooks/useReadSession'
+import { FEATURE_FLAGS } from '../../../config/featureFlags'
 
 type LpPosition = { pool: Pool; share: number; usd: number }
 
@@ -238,33 +239,37 @@ const AccountPanel: React.FC<{ onClose: () => void }> = ({ onClose }) => {
       cache[address] = { ...cache[address], ...patch }
       if (alive) setData(d => ({ ...d, ...patch }))
     }
-    sdk
-      .getStakingUserInfo(address)
-      .then(info =>
-        merge({
-          staked: toNative(info?.userStaked),
-          stakeRewards: toNative(info?.pendingRewards)
-        })
-      )
-      .catch(() => merge({ staked: 0, stakeRewards: 0 }))
-    if (hasReadSession(address)) {
-      readSessionFetch<{
-        dashboard?: { totalUnpaid?: number; totalEarnings?: number }
-      }>(
-        address,
-        `/api/v1/affiliate/dashboard?address=${encodeURIComponent(address)}`
-      )
-        .then(res => {
-          const d = res?.dashboard
+    // A disabled mode (REACT_APP_ENABLE_<MODE>=false) makes no request.
+    if (FEATURE_FLAGS.STAKING)
+      sdk
+        .getStakingUserInfo(address)
+        .then(info =>
           merge({
-            affiliate: Number(d?.totalUnpaid ?? d?.totalEarnings ?? 0)
+            staked: toNative(info?.userStaked),
+            stakeRewards: toNative(info?.pendingRewards)
           })
-        })
-        .catch(() => merge({ affiliate: 0 }))
-      rewardsApi
-        .getPendingRewards(address)
-        .then(p => merge({ tradingRewards: Number(p?.total ?? 0) }))
-        .catch(() => undefined)
+        )
+        .catch(() => merge({ staked: 0, stakeRewards: 0 }))
+    if (hasReadSession(address)) {
+      if (FEATURE_FLAGS.AFFILIATES)
+        readSessionFetch<{
+          dashboard?: { totalUnpaid?: number; totalEarnings?: number }
+        }>(
+          address,
+          `/api/v1/affiliate/dashboard?address=${encodeURIComponent(address)}`
+        )
+          .then(res => {
+            const d = res?.dashboard
+            merge({
+              affiliate: Number(d?.totalUnpaid ?? d?.totalEarnings ?? 0)
+            })
+          })
+          .catch(() => merge({ affiliate: 0 }))
+      if (FEATURE_FLAGS.REWARDS)
+        rewardsApi
+          .getPendingRewards(address)
+          .then(p => merge({ tradingRewards: Number(p?.total ?? 0) }))
+          .catch(() => undefined)
     }
     return () => {
       alive = false
@@ -392,52 +397,66 @@ const AccountPanel: React.FC<{ onClose: () => void }> = ({ onClose }) => {
         </Section>
       )}
 
-      <Section>
-        <span>Your referral link</span>
-        <div style={{ display: 'flex', gap: 6 }}>
-          <RefBox title={refLink}>{refLink.replace(/^https?:\/\//, '')}</RefBox>
-          <CopyBtn
-            onClick={() => {
-              copyText(refLink)
-              toast('success', 'Link copied', short(refLink, 24, 6))
-            }}
-          >
-            Copy
-          </CopyBtn>
-        </div>
-      </Section>
+      {FEATURE_FLAGS.AFFILIATES && (
+        <Section>
+          <span>Your referral link</span>
+          <div style={{ display: 'flex', gap: 6 }}>
+            <RefBox title={refLink}>
+              {refLink.replace(/^https?:\/\//, '')}
+            </RefBox>
+            <CopyBtn
+              onClick={() => {
+                copyText(refLink)
+                toast('success', 'Link copied', short(refLink, 24, 6))
+              }}
+            >
+              Copy
+            </CopyBtn>
+          </div>
+        </Section>
+      )}
 
-      <Section>
-        <span>Earnings</span>
-        <Line $green>
-          <span>Staking rewards</span>
-          {data.stakeRewards !== undefined ? (
-            <span>{fmtAmount(data.stakeRewards)} LUNES</span>
-          ) : (
-            loading
+      {(FEATURE_FLAGS.STAKING ||
+        FEATURE_FLAGS.REWARDS ||
+        FEATURE_FLAGS.AFFILIATES) && (
+        <Section>
+          <span>Earnings</span>
+          {FEATURE_FLAGS.STAKING && (
+            <Line $green>
+              <span>Staking rewards</span>
+              {data.stakeRewards !== undefined ? (
+                <span>{fmtAmount(data.stakeRewards)} LUNES</span>
+              ) : (
+                loading
+              )}
+            </Line>
           )}
-        </Line>
-        <Line $green>
-          <span>Trading rewards</span>
-          {/* Private read: shown with the read session; otherwise link out
+          {FEATURE_FLAGS.REWARDS && (
+            <Line $green>
+              <span>Trading rewards</span>
+              {/* Private read: shown with the read session; otherwise link out
               instead of prompting the wallet just for opening this panel. */}
-          {hasSession && data.tradingRewards !== undefined ? (
-            <span>{fmtAmount(data.tradingRewards)} LUNES</span>
-          ) : (
-            <LinkBtn onClick={() => go('/rewards')}>View</LinkBtn>
+              {hasSession && data.tradingRewards !== undefined ? (
+                <span>{fmtAmount(data.tradingRewards)} LUNES</span>
+              ) : (
+                <LinkBtn onClick={() => go('/rewards')}>View</LinkBtn>
+              )}
+            </Line>
           )}
-        </Line>
-        <Line $green>
-          <span>Affiliate commissions</span>
-          {!hasSession ? (
-            <LinkBtn onClick={() => go('/affiliates')}>View</LinkBtn>
-          ) : data.affiliate !== undefined ? (
-            <span>{usd(data.affiliate)}</span>
-          ) : (
-            loading
+          {FEATURE_FLAGS.AFFILIATES && (
+            <Line $green>
+              <span>Affiliate commissions</span>
+              {!hasSession ? (
+                <LinkBtn onClick={() => go('/affiliates')}>View</LinkBtn>
+              ) : data.affiliate !== undefined ? (
+                <span>{usd(data.affiliate)}</span>
+              ) : (
+                loading
+              )}
+            </Line>
           )}
-        </Line>
-      </Section>
+        </Section>
+      )}
 
       <div style={{ display: 'flex', gap: 8 }}>
         <FootBtn onClick={() => go('/activity')}>Activity</FootBtn>

@@ -1,0 +1,3 @@
+#!/bin/sh
+echo "sleep $*" >> "$FAKE/log"
+exit 0

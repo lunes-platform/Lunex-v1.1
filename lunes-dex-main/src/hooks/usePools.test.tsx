@@ -73,7 +73,9 @@ it('reads LETH precision from on-chain metadata instead of assuming Ethereum dec
   expect(state.pools[0].token1.symbol).toBe('LUSDT')
   expect(state.pools[0].liquidity).toBe(600000)
   expect(state.pools[0].fee).toBe('0.5%')
-  expect(state.pools[0].fees24h).toBe(3)
+  // no reliable AMM volume source: unknown, not a figure derived from spot volume
+  expect(state.pools[0].fees24h).toBeNull()
+  expect(state.pools[0].volume24h).toBeNull()
 })
 
 it('keeps on-chain labels and precision for tokens outside the registry', async () => {

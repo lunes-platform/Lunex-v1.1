@@ -4,7 +4,6 @@ import { rewardScheduler } from '../services/rewardScheduler';
 import {
   getSignedAuthInput,
   verifyWalletActionSignature,
-  verifyWalletReadSignature,
 } from '../middleware/auth';
 import {
   readAuthSchema,

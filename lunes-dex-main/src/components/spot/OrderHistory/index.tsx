@@ -256,7 +256,7 @@ const OrderHistory: React.FC = () => {
             const isMaker = t.makerAddress === walletAddress
             const fee = parseFloat(isMaker ? t.makerFee : t.takerFee) || 0
             const b = calcFeeBreakdown(fee, isMaker)
-            const split = `${isMaker ? 'Maker' : 'Taker'} fee split — Team ${fmtAmt(b.team)} · Stakers ${fmtAmt(b.stakers)} · Affiliates ${fmtAmt(b.affiliates)}${b.treasury > 0 ? ` · Treasury ${fmtAmt(b.treasury)}` : ''}`
+            const split = `${isMaker ? 'Maker' : 'Taker'} fee split — whole fee to the treasury (${fmtAmt(b.treasury)})`
             const side = isMaker
               ? t.side.toUpperCase() === 'BUY'
                 ? 'SELL'

@@ -93,7 +93,7 @@ describe('asymmetricService', () => {
           strategyId: 'strategy-1',
           trigger: 'MANUAL',
           side: 'BUY',
-          status: 'SUCCESS',
+          status: 'CONFIG_ONLY',
         }),
       }),
     );

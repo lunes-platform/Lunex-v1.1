@@ -2,16 +2,17 @@
 
 /**
  * Parameters that define one side (buy or sell) of an asymmetric curve.
- * All amounts are strings to avoid floating-point precision issues (plancks × 10^8).
+ * All amounts are decimal strings in human token units (e.g. '1000.5'), NOT
+ * plancks: the API scales them by 10^12 before they reach the contract.
  */
 export interface CurveParameters {
-  /** Base liquidity (k), in plancks scaled by 10^8 */
+  /** Base liquidity (k), in human token units (decimal string) */
   k: string;
   /** Borrowed leverage amount (links to MarginAccount) */
   leverageL: string;
   /** Fraction of leverage allocated to this curve (0–1) */
   allocationC: number;
-  /** Maximum volume this curve operates on, in plancks */
+  /** Maximum volume this curve operates on, in human token units (decimal string) */
   maxCapacityX0: string;
   /** Curvature exponent γ (integer 1–5). 1 = linear, 5 = highly exponential */
   gamma: number;
@@ -110,7 +111,7 @@ export interface StrategyStatus {
   agentId: string | null;
   status: StrategyHealthState;
   isAutoRebalance: boolean;
-  /** Amount accumulated by the Sentinel while cooling down (plancks string) */
+  /** Amount accumulated by the Sentinel while cooling down (human token units, decimal string) */
   pendingRebalanceAmount: string;
   lastRebalancedAt: string | Date | null;
   buyCurve: StrategyCurveStatus;
@@ -143,7 +144,7 @@ export interface UpdateCurveInput {
   isBuySide: boolean;
   /** New curvature (1–5) */
   newGamma?: number;
-  /** New maximum capacity (plancks string) */
+  /** New maximum capacity (human token units, decimal string — not plancks) */
   newMaxCapacityX0?: string;
   /** New fee in basis points */
   newFeeTargetBps?: number;

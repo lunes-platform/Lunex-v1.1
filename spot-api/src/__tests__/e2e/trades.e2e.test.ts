@@ -1,6 +1,6 @@
 import request from 'supertest';
 import app from './testApp';
-import { ADMIN_AUTH_HEADER, buildSignedQuery } from './authTestUtils';
+import { ADMIN_AUTH_HEADER, buildSignedReadHeaders } from './authTestUtils';
 
 jest.mock('../../db', () => ({
   __esModule: true,
@@ -69,7 +69,8 @@ describe('Trades API E2E', () => {
     it('should return 200 with valid signed read', async () => {
       const res = await request(app)
         .get('/api/v1/trades')
-        .query(buildSignedQuery('address', 'test-addr-123'));
+        .query({ address: '5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY' })
+        .set(buildSignedReadHeaders());
 
       expect(res.status).toBe(200);
       expect(res.body).toHaveProperty('trades');

@@ -1,5 +1,12 @@
 import dotenv from 'dotenv';
+import path from 'path';
 import { parseTrustProxy } from './utils/trustProxy';
+import { parseInternalHttpPort } from './utils/httpSecurity';
+import {
+  SPOT_API_ROOT,
+  asymmetricBundlePath,
+  contractMetadataPath,
+} from './utils/contractMetadata';
 dotenv.config();
 
 function parseCsv(value: string | undefined, fallback: string[]) {
@@ -30,9 +37,19 @@ const traderPoolPct = parseInt(process.env.TRADER_POOL_PCT || '30', 10);
 const stakerPoolPct = parseInt(process.env.STAKER_POOL_PCT || '30', 10);
 const rewardSplitTotalPct = leaderPoolPct + traderPoolPct + stakerPoolPct;
 
+const HTTP_PORT = parseInt(process.env.PORT || '4000', 10);
+const WS_PORT = parseInt(process.env.WS_PORT || '4001', 10);
+
 export const config = {
-  port: parseInt(process.env.PORT || '4000', 10),
-  wsPort: parseInt(process.env.WS_PORT || '4001', 10),
+  port: HTTP_PORT,
+  wsPort: WS_PORT,
+  // Optional listener for services on the private network (listing relayer,
+  // admin server actions). Never published and never a reverse-proxy
+  // upstream; see createHttpsEnforcer. Blank = disabled.
+  internalHttpPort: parseInternalHttpPort(process.env.INTERNAL_HTTP_PORT, {
+    port: HTTP_PORT,
+    wsPort: WS_PORT,
+  }),
   nodeEnv: NODE_ENV,
   isProd: IS_PROD,
   // TRUST_PROXY: hop count ("1" = nginx, "2" = Cloudflare → nginx), legacy
@@ -55,6 +72,10 @@ export const config = {
     acceptLegacy: process.env.SIGNING_ACCEPT_LEGACY
       ? process.env.SIGNING_ACCEPT_LEGACY === 'true'
       : !IS_PROD,
+    // Deprecation window only: accept the signed-read proof (nonce, timestamp,
+    // signature) from the query string. Default OFF in every environment; the
+    // proof belongs in the X-Lunex-* headers, never in the URL.
+    allowQuerySignedReads: process.env.ALLOW_QUERY_SIGNED_READS === 'true',
   },
 
   cors: {
@@ -94,8 +115,13 @@ export const config = {
     nativeTokenAddress: process.env.NATIVE_TOKEN_ADDRESS || '',
     // Factory contract — source of truth for pair existence (on-chain validation)
     factoryContractAddress: process.env.FACTORY_CONTRACT_ADDRESS || '',
-    factoryContractMetadataPath:
-      process.env.FACTORY_CONTRACT_METADATA_PATH || './abis/Factory.json',
+    // FACTORY_CONTRACT_METADATA_PATH or spot-api/abis/Factory.json.
+    factoryContractMetadataPath: contractMetadataPath('Factory'),
+    // Only events emitted by these contracts count as listing proofs.
+    listingManagerContractAddress:
+      process.env.LISTING_MANAGER_CONTRACT_ADDRESS || '',
+    liquidityLockContractAddress:
+      process.env.LIQUIDITY_LOCK_CONTRACT_ADDRESS || '',
   },
 
   bridge: {
@@ -132,6 +158,12 @@ export const config = {
   socialAnalytics: {
     enabled: process.env.SOCIAL_ANALYTICS_ENABLED === 'true',
     chainName: process.env.SOCIAL_ANALYTICS_CHAIN_NAME || 'lunes',
+    // Deployment address file read by the RPC indexing path (router, wnative,
+    // pairs, tokens, copy vaults). Production has no default: the file must
+    // be named explicitly so local devnet addresses never apply there.
+    addressesPath:
+      (process.env.SOCIAL_ANALYTICS_ADDRESSES_PATH || '').trim() ||
+      (IS_PROD ? '' : path.join(SPOT_API_ROOT, 'deployed-addresses.json')),
     startBlock: parseInt(process.env.SOCIAL_ANALYTICS_START_BLOCK || '0', 10),
     backfillBlocks: parseInt(
       process.env.SOCIAL_ANALYTICS_BACKFILL_BLOCKS || '2000',
@@ -166,6 +198,19 @@ export const config = {
   },
 
   margin: {
+    // Backend kill-switch for every user-facing margin route. The margin
+    // ledger has no on-chain custody, so it defaults to OFF in production
+    // (and the production guards refuse to boot with it forced on).
+    enabled: process.env.MARGIN_ENABLED
+      ? process.env.MARGIN_ENABLED === 'true'
+      : !IS_PROD,
+    // Smallest collateral accepted when opening a position (collateral token
+    // units) and the cap of simultaneously OPEN positions per account.
+    minPositionCollateral: process.env.MARGIN_MIN_POSITION_COLLATERAL || '1',
+    maxOpenPositionsPerAccount: parseInt(
+      process.env.MARGIN_MAX_OPEN_POSITIONS_PER_ACCOUNT || '20',
+      10,
+    ),
     markPriceMaxAgeMs: parseInt(
       process.env.MARGIN_MARK_PRICE_MAX_AGE_MS || '120000',
       10,
@@ -191,6 +236,16 @@ export const config = {
     enabled: process.env.SUBQUERY_ENDPOINT
       ? process.env.SUBQUERY_ENABLED !== 'false'
       : false,
+  },
+
+  // Asymmetric pair: the /api/v1/asymmetric routes are always mounted, so the
+  // bundle served by /contract-bundle is checked at boot in production.
+  // ASYMMETRIC_CONTRACT_BUNDLE_PATH or spot-api/abis/AsymmetricPair.contract.
+  asymmetric: {
+    enabled: true,
+    bundlePath: asymmetricBundlePath(),
+    // Only tests set it; unset means spot-api/abis.
+    allowedDir: undefined as string | undefined,
   },
 
   redis: {
@@ -235,8 +290,8 @@ export const config = {
     rewardSplitValid: rewardSplitTotalPct === 100,
     treasuryAddress: process.env.TREASURY_ADDRESS || '',
     stakingContractAddress: process.env.STAKING_CONTRACT_ADDRESS || '',
-    stakingContractMetadataPath:
-      process.env.STAKING_CONTRACT_METADATA_PATH || './abis/Staking.json',
+    // STAKING_CONTRACT_METADATA_PATH or spot-api/abis/Staking.json.
+    stakingContractMetadataPath: contractMetadataPath('Staking'),
   },
 
   // Price precision: 10^8 (same as contract)

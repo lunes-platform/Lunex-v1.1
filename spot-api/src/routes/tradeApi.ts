@@ -13,7 +13,18 @@ import {
 import { executionLayerService } from '../services/executionLayerService';
 import { settlementService } from '../services/settlementService';
 import prisma from '../db';
+import { Decimal } from '@prisma/client/runtime/library';
 import { log } from '../utils/logger';
+import {
+  accountAddressFilter,
+  isSameAccount,
+  pairSymbolString,
+  positiveDecimalString,
+  toCanonicalAddress,
+} from '../utils/validation';
+import { generateOrderNonce } from '../utils/orderNonce';
+import { checkRedisRateLimit } from '../utils/redisRateLimit';
+import { ApiError } from '../middleware/errors';
 
 const router = Router();
 
@@ -27,10 +38,11 @@ router.use(keyRotationWarning());
 
 // ─── Validation ─────────────────────────────────────────────────
 
+// Same field rules as the wallet path (CreateOrderSchema).
 const SwapSchema = z.object({
-  pairSymbol: z.string().min(1),
+  pairSymbol: pairSymbolString,
   side: z.enum(['BUY', 'SELL']),
-  amount: z.string().min(1),
+  amount: positiveDecimalString,
   maxSlippageBps: z.coerce
     .number()
     .int()
@@ -41,13 +53,20 @@ const SwapSchema = z.object({
 });
 
 const LimitOrderSchema = z.object({
-  pairSymbol: z.string().min(1),
+  pairSymbol: pairSymbolString,
   side: z.enum(['BUY', 'SELL']),
-  price: z.string().min(1),
-  amount: z.string().min(1),
+  price: positiveDecimalString,
+  amount: positiveDecimalString,
   timeInForce: z.enum(['GTC', 'IOC', 'FOK']).optional().default('GTC'),
-  stopPrice: z.string().optional(),
+  stopPrice: positiveDecimalString.optional(),
 });
+
+const DAILY_TRADE_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+// Same per-wallet cancel quota (and Redis key) as routes/orders.ts, so agent
+// and wallet cancellations of one account share a single budget.
+const CANCEL_RATE_WINDOW_MS = 60_000;
+const CANCEL_RATE_MAX = 20;
 
 // ─── Helpers ────────────────────────────────────────────────────
 
@@ -63,18 +82,19 @@ async function validateTradeLimits(
     );
   }
 
-  const todayTrades = await prisma.agent.findUnique({
-    where: { id: agent.id },
-    select: { totalTrades: true },
+  // Orders this agent placed in the last 24 hours. M-09: rows are stored
+  // under the canonical maker; legacy rows keep the agent's raw string.
+  const ordersInWindow = await prisma.order.count({
+    where: {
+      makerAddress: accountAddressFilter(agent.walletAddress),
+      signature: `agent:${agent.id}`,
+      createdAt: { gte: new Date(Date.now() - DAILY_TRADE_WINDOW_MS) },
+    },
   });
-
-  // Lifetime trade count as a rough daily limit proxy (sliding window on hold)
-  const APPROX_DAYS_PER_YEAR = 365;
-  if (
-    (todayTrades?.totalTrades ?? 0) >
-    agent.dailyTradeLimit * APPROX_DAYS_PER_YEAR
-  ) {
-    throw new Error(
+  if (ordersInWindow >= agent.dailyTradeLimit) {
+    throw new ApiError(
+      429,
+      'DAILY_TRADE_LIMIT_EXCEEDED',
       `Daily trade limit (${agent.dailyTradeLimit}) exceeded for your staking tier (${agent.stakingTier})`,
     );
   }
@@ -110,7 +130,7 @@ async function emitCopyTradeSignalIfLeader(
 
   // Defense in depth: an agent may only signal for its OWN leader. A link to
   // a leader whose address is not the agent's wallet never emits signals.
-  if (agent.leader.address !== agent.walletAddress) return null;
+  if (!isSameAccount(agent.leader.address, agent.walletAddress)) return null;
 
   const amountValue = Number.parseFloat(trade.amount);
   const amountOutMin =
@@ -189,7 +209,7 @@ router.post(
         });
       }
 
-      const nonce = `agent_${agent.id}_${Date.now()}`;
+      const nonce = generateOrderNonce();
 
       const order = await orderService.createOrder({
         pairSymbol: parsed.data.pairSymbol,
@@ -292,7 +312,7 @@ router.post(
         });
       }
 
-      const nonce = `agent_${agent.id}_${Date.now()}`;
+      const nonce = generateOrderNonce();
 
       const order = await orderService.createOrder({
         pairSymbol: parsed.data.pairSymbol,
@@ -360,6 +380,22 @@ router.delete(
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const agent = req.agent!;
+
+      // Anti-spoofing: rate limit cancellations per wallet
+      const cancelQuota = await checkRedisRateLimit({
+        key: `ratelimit:cancel:${
+          toCanonicalAddress(agent.walletAddress) ?? agent.walletAddress
+        }`,
+        limit: CANCEL_RATE_MAX,
+        windowMs: CANCEL_RATE_WINDOW_MS,
+      });
+      if (!cancelQuota.allowed) {
+        return res.status(429).json({
+          error: 'Too many cancellations. Max 20 per minute.',
+          code: 'RATE_LIMITED',
+        });
+      }
+
       const order = await orderService.cancelOrder(
         req.params.id,
         agent.walletAddress,
@@ -415,23 +451,22 @@ router.get(
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const agent = req.agent!;
+      // M-09: new rows are canonical, legacy rows keep the agent's raw string.
+      const account = accountAddressFilter(agent.walletAddress);
 
-      const [balances, openOrders, recentTrades] = await Promise.all([
+      const [balanceRows, openOrders, recentTrades] = await Promise.all([
         prisma.userBalance.findMany({
-          where: { address: agent.walletAddress },
+          where: { address: account },
         }),
         prisma.order.count({
           where: {
-            makerAddress: agent.walletAddress,
+            makerAddress: account,
             status: { in: ['OPEN', 'PARTIAL'] },
           },
         }),
         prisma.trade.findMany({
           where: {
-            OR: [
-              { makerAddress: agent.walletAddress },
-              { takerAddress: agent.walletAddress },
-            ],
+            OR: [{ makerAddress: account }, { takerAddress: account }],
           },
           orderBy: { createdAt: 'desc' },
           take: 10,
@@ -446,15 +481,31 @@ router.get(
         }),
       ]);
 
+      // One entry per token even when the account has rows in two encodings.
+      const byToken = new Map<
+        string,
+        { available: Decimal; locked: Decimal }
+      >();
+      for (const row of balanceRows) {
+        const entry = byToken.get(row.token);
+        byToken.set(row.token, {
+          available: (entry?.available ?? new Decimal(0)).plus(
+            row.available.toString(),
+          ),
+          locked: (entry?.locked ?? new Decimal(0)).plus(row.locked.toString()),
+        });
+      }
+      const balances = [...byToken].map(([token, entry]) => ({
+        token,
+        available: parseFloat(entry.available.toString()),
+        locked: parseFloat(entry.locked.toString()),
+      }));
+
       res.json({
         agentId: agent.id,
         walletAddress: agent.walletAddress,
         stakingTier: agent.stakingTier,
-        balances: balances.map((b) => ({
-          token: b.token,
-          available: parseFloat(b.available.toString()),
-          locked: parseFloat(b.locked.toString()),
-        })),
+        balances,
         openOrders,
         recentTrades: recentTrades.map((t) => ({
           id: t.id,

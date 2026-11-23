@@ -15,10 +15,8 @@ import { ApiError } from '../middleware/errors';
 import { getRedis } from '../utils/redis';
 import {
   calculateLeaderTradePnlPct,
-  calculateGrossWithdrawal,
   calculatePerformanceFeeOnWithdrawal,
   calculatePositionValue,
-  calculateSharesToMint,
   deriveAmountOut,
   hashApiKey,
   planTwapSlices,

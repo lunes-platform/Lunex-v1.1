@@ -1,4 +1,5 @@
 import { HttpClient } from '../http-client';
+import { signedReadHeaders } from '../spot-utils';
 import {
   DistributedRewardWeek,
   PendingRewardsSummary,
@@ -46,9 +47,11 @@ export class RewardsModule {
    * `stakerClaimMode: "on-chain"` instead of returning per-user staker rows.
    */
   async getPending(input: RewardsPendingInput): Promise<PendingRewardsSummary> {
+    const { address, nonce, timestamp, signature } = input;
     const response = await this.http.get<{ pending: PendingRewardsSummary }>(
       '/api/v1/rewards/pending',
-      input,
+      { address },
+      { headers: signedReadHeaders({ nonce, timestamp, signature }) },
     );
     return response.pending;
   }
@@ -58,9 +61,11 @@ export class RewardsModule {
    * Staker rewards live in the staking contract and are not materialized here.
    */
   async getHistory(input: RewardsHistoryInput): Promise<RewardHistoryEntry[]> {
+    const { address, limit, nonce, timestamp, signature } = input;
     const response = await this.http.get<{ history: RewardHistoryEntry[] }>(
       '/api/v1/rewards/history',
-      input,
+      { address, limit },
+      { headers: signedReadHeaders({ nonce, timestamp, signature }) },
     );
     return response.history;
   }

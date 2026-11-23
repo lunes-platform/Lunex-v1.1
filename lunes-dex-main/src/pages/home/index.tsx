@@ -30,7 +30,12 @@ import { openWalletModal } from 'pages/header/modals/wallets'
 import { useTx } from 'context/TxContext'
 import useSelectOptions from 'hooks/useSelectOptions'
 import useSwap from 'hooks/useSwap'
-import { balanceFraction } from 'utils/gasReserve'
+import type { SwapQuote } from 'hooks/useSwap'
+import {
+  balanceFraction,
+  exceedsSpendable,
+  maxSpendableNative
+} from 'utils/gasReserve'
 import { isLunes } from 'utils/nativeToken'
 import * as S from './styles'
 import * as M from './modals'
@@ -42,6 +47,7 @@ import {
   SLIPPAGE_RISK,
   buildDetailRows
 } from './details'
+import { feeBlockReason, networkFeeRow } from './networkFee'
 
 const SLIP_KEY = 'lunex-swap-slippage'
 /** Default slippage set in the header settings menu. */
@@ -113,6 +119,8 @@ const Home = () => {
   const [invert, setInvert] = useState(false)
   const [reviewOpen, setReviewOpen] = useState(false)
   const [needsApproval, setNeedsApproval] = useState<boolean | null>(null)
+  const [confirming, setConfirming] = useState(false)
+  const [confirmNotice, setConfirmNotice] = useState<string | null>(null)
 
   const setSlippage = (v: number) => {
     setSlippageState(v)
@@ -152,19 +160,28 @@ const Home = () => {
   const fromBal = from ? balances[from.acronym] : undefined
   const toBal = to ? balances[to.acronym] : undefined
 
+  // Native LUNES must keep existential deposit + fee buffer (utils/gasReserve)
+  // for the typed amount too, not only for MAX / 50%.
+  const fromIsNative = isLunes(from)
+  const spendableRaw = fromBal
+    ? fromIsNative
+      ? maxSpendableNative(fromBal.raw || '0')
+      : fromBal.raw || '0'
+    : '0'
   const exceeds = useMemo(() => {
     if (!connected || !from || !fromBal || amountNum <= 0) return false
     try {
-      return (
-        BigInt(sdk.parseAmount(amount, from.decimals || 8)) >
-        BigInt(fromBal.raw || '0')
+      return exceedsSpendable(
+        sdk.parseAmount(amount, from.decimals || 8),
+        fromBal.raw || '0',
+        fromIsNative
       )
     } catch {
       return amountNum > fromBal.value
     }
     // sdk helpers are pure
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connected, from, fromBal, amount, amountNum])
+  }, [connected, from, fromBal, amount, amountNum, fromIsNative])
 
   const priceOf = (t: Token | null) => (t ? (prices[t.acronym] ?? 0) : 0)
   const out = amountNum > 0 && quote ? quote.amountOut : 0
@@ -241,19 +258,54 @@ const Home = () => {
         ? `I understand that a ${slippage}% slippage tolerance can fill at a noticeably worse price.`
         : null
 
+  const reviewRows = swap.isWrapOrUnwrap
+    ? rows
+    : [...rows, networkFeeRow(swap.fee)]
+  const feeBlock = swap.isWrapOrUnwrap ? null : feeBlockReason(swap.fee)
+
   const openReview = () => {
-    if (loading || !quote) return
+    if (loading || !quote || quote.exceedsRouterCap) return
     setSettingsOpen(false)
     setNeedsApproval(null)
+    setConfirmNotice(null)
     setReviewOpen(true)
     swap.needsApproval().then(setNeedsApproval)
+    swap.estimateFee()
   }
 
   const confirm = async () => {
-    if (!from || !to || !quote) return
+    if (!from || !to || !quote || confirming) return
+    // The quote can be stale (reserves move every block): re-quote right
+    // before signing and sign only if what the user reviewed still holds.
+    const reviewedMin = swap.minReceivedRaw
+    setConfirming(true)
+    setConfirmNotice(null)
+    let fresh: SwapQuote | null = null
+    try {
+      fresh = await swap.requote()
+    } finally {
+      setConfirming(false)
+    }
+    if (!fresh) {
+      setReviewOpen(false)
+      return
+    }
+    if (fresh.exceedsRouterCap) {
+      setReviewOpen(false)
+      return
+    }
+    const freshMin = swap.minRawFor(fresh)
+    if (BigInt(freshMin) < BigInt(reviewedMin)) {
+      const fmtMin = (raw: string) =>
+        fmtAmount(Number(sdk.formatAmount(raw, to.decimals)))
+      setConfirmNotice(
+        `The price moved: you would now receive at least ${fmtMin(freshMin)} ${to.acronym} instead of ${fmtMin(reviewedMin)} ${to.acronym}. Review the updated quote and confirm again. Nothing was sent.`
+      )
+      return
+    }
     setReviewOpen(false)
     const approval = needsApproval ?? (await swap.needsApproval())
-    const steps = swap.buildSteps(approval)
+    const steps = swap.buildSteps(approval, fresh)
     if (!steps.length) return
     const txt = `${fmtAmount(amountNum)} ${from.acronym} → ${fmtAmount(out)} ${to.acronym}`
     tx.run({
@@ -289,8 +341,14 @@ const Home = () => {
   else if (exceeds) cta = { label: `Insufficient ${from.acronym} balance` }
   else if (!quote && loading) cta = { label: 'Fetching best price…' }
   else if (!quote)
-    cta = { label: swap.error ? 'Quote unavailable' : 'Insufficient liquidity' }
-  else if (impact > IMPACT_BLOCK) cta = { label: 'Price impact too high' }
+    cta = {
+      label:
+        swap.errorKind === 'liquidity'
+          ? 'Insufficient liquidity'
+          : 'Quote unavailable'
+    }
+  else if (quote.exceedsRouterCap || impact > IMPACT_BLOCK)
+    cta = { label: 'Price impact too high' }
   else
     cta = {
       label: impact > IMPACT_RISK ? 'Review swap · high impact' : 'Review swap',
@@ -369,7 +427,13 @@ const Home = () => {
             <span>{usdLabel(amountNum, from)}</span>
             {exceeds && from && fromBal && (
               <S.PayError role="alert">
-                Max {fmtAmount(fromBal.value)} {from.acronym}
+                Max{' '}
+                {fromIsNative
+                  ? fmtAmount(
+                      Number(sdk.formatAmount(spendableRaw, from.decimals || 8))
+                    )
+                  : fmtAmount(fromBal.value)}{' '}
+                {from.acronym}
               </S.PayError>
             )}
           </S.PanelBottom>
@@ -436,7 +500,14 @@ const Home = () => {
           <S.QuoteError role="status">{swap.error}</S.QuoteError>
         )}
 
-        {showDetails && impact >= IMPACT_WARN && (
+        {showDetails && quote?.exceedsRouterCap && (
+          <S.ImpactWarn role="alert">
+            <AlertTriangle size={16} strokeWidth={2} />
+            {`This trade is ${(quote.routerImpactBps / 100).toFixed(2)}% of the pool, above the ${quote.maxImpactBps / 100}% router limit. Try a smaller amount.`}
+          </S.ImpactWarn>
+        )}
+
+        {showDetails && !quote?.exceedsRouterCap && impact >= IMPACT_WARN && (
           <S.ImpactWarn role="alert">
             <AlertTriangle size={16} strokeWidth={2} />
             {impact > IMPACT_BLOCK
@@ -481,11 +552,14 @@ const Home = () => {
           receiveLabel={`${fmtAmount(out)} ${to.acronym}`}
           usdIn={usdLabel(amountNum, from)}
           usdOut={usdLabel(out, to)}
-          rows={rows}
+          rows={reviewRows}
           minOutLabel={`${fmtAmount(swap.minReceived)} ${to.acronym}`}
           riskText={riskText}
           danger={impact > IMPACT_RISK}
           needsApproval={needsApproval}
+          blockedReason={feeBlock}
+          notice={confirmNotice}
+          busy={confirming}
         />
       )}
     </Page>

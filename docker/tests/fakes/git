@@ -1,0 +1,38 @@
+#!/bin/bash
+# Test double for git as used by lunex-deploy (read/write state in $FAKE).
+echo "git $*" >> "$FAKE/log"
+val() { if [ -f "$FAKE/$1" ]; then tr -d '\n' < "$FAKE/$1"; fi; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -c|-C) shift 2 ;;
+    *) break ;;
+  esac
+done
+cmd="$1"; shift
+pad() { t="$1"; while [ ${#t} -lt 40 ]; do t="${t}0"; done; echo "$t"; }
+case "$cmd" in
+  fetch) [ -f "$FAKE/fetch_fail" ] && exit 1; exit 0 ;;
+  rev-parse)
+    case "$1" in
+      HEAD) val head; echo; exit 0 ;;
+      --verify)
+        spec="${3%%^*}"
+        case " $(val unknown_tags) " in *" $spec "*) exit 1;; esac
+        pad "$spec"; exit 0 ;;
+    esac
+    exit 1 ;;
+  merge-base)
+    commit="$2"; ref="$3"
+    case "$ref" in
+      *main) case " $(val not_on_main) " in *" ${commit:0:7} "*) exit 1;; esac; exit 0 ;;
+      *develop) case " $(val on_develop) " in *" ${commit:0:7} "*) exit 0;; esac; exit 1 ;;
+    esac
+    exit 1 ;;
+  checkout) for last in "$@"; do :; done; [ "$last" = "$(val checkout_fail_for)" ] && exit 1; printf '%s' "$last" > "$FAKE/head"; exit 0 ;;
+  ls-tree)
+    commit="$2"
+    if [ -f "$FAKE/cfg_by_commit" ]; then blob="blob-${commit:0:7}"; else blob="blob-const"; fi
+    echo "100644 blob $blob $4"
+    exit 0 ;;
+esac
+exit 0

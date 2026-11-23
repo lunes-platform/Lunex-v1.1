@@ -26,23 +26,25 @@ function installVaultContract(opts: {
       return Promise.resolve(() => undefined)
     }
   )
-  const txDeposit = vi.fn(() => ({ signAndSend }))
-  const txWithdraw = vi.fn(() => ({ signAndSend }))
-  const txRequestWithdrawal = vi.fn(() => ({ signAndSend }))
+  // paymentInfo: network fee estimate read before signing (txPipeline)
+  const paymentInfo = vi.fn().mockResolvedValue({ partialFee: 1n })
+  const txDeposit = vi.fn(() => ({ signAndSend, paymentInfo }))
+  const txWithdraw = vi.fn(() => ({ signAndSend, paymentInfo }))
+  const txRequestWithdrawal = vi.fn(() => ({ signAndSend, paymentInfo }))
   const query = {
     deposit: vi.fn().mockResolvedValue({
       result: { isOk: true, isErr: false },
-      gasRequired: { refTime: 1 },
+      gasRequired: { refTime: 1, proofSize: 1 },
       output: { toJSON: () => opts.dryOutput ?? { ok: { ok: '1' } } }
     }),
     withdraw: vi.fn().mockResolvedValue({
       result: { isOk: true, isErr: false },
-      gasRequired: { refTime: 1 },
+      gasRequired: { refTime: 1, proofSize: 1 },
       output: { toJSON: () => opts.dryOutput ?? { ok: { ok: '1' } } }
     }),
     requestWithdrawal: vi.fn().mockResolvedValue({
       result: { isOk: true, isErr: false },
-      gasRequired: { refTime: 1 },
+      gasRequired: { refTime: 1, proofSize: 1 },
       output: { toJSON: () => opts.dryOutput ?? { ok: { ok: 86_401_000 } } }
     }),
     getWithdrawalRequest: vi.fn().mockResolvedValue({
@@ -66,7 +68,16 @@ function installVaultContract(opts: {
       requestWithdrawal: txRequestWithdrawal
     }
   }))
-  service.api = { registry: { createType: vi.fn(() => ({})) } }
+  service.api = {
+    registry: { createType: vi.fn(() => ({})) },
+    // free balance + existential deposit for the fee preflight (txPipeline)
+    query: {
+      system: {
+        account: vi.fn().mockResolvedValue({ data: { free: 10n ** 18n } })
+      }
+    },
+    consts: { balances: { existentialDeposit: 1n } }
+  }
   service.ContractPromiseCtor = ctor
   return {
     ctor,

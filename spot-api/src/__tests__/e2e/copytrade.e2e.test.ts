@@ -3,7 +3,7 @@ import app from './testApp';
 import {
   ADMIN_AUTH_HEADER,
   buildSignedBody,
-  buildSignedQuery,
+  buildSignedReadHeaders,
 } from './authTestUtils';
 import { copytradeService } from '../../services/copytradeService';
 
@@ -69,7 +69,8 @@ describe('Copytrade API E2E', () => {
     it('should return 200 with valid signed read', async () => {
       const res = await request(app)
         .get('/api/v1/copytrade/positions')
-        .query(buildSignedQuery('address', 'test-addr-123'));
+        .query({ address: 'test-addr-123' })
+        .set(buildSignedReadHeaders());
 
       expect(res.status).toBe(200);
       expect(res.body).toHaveProperty('positions');
@@ -87,7 +88,8 @@ describe('Copytrade API E2E', () => {
     it('should accept signed address filter', async () => {
       const res = await request(app)
         .get('/api/v1/copytrade/activity')
-        .query(buildSignedQuery('address', 'test-addr-123'));
+        .query({ address: 'test-addr-123' })
+        .set(buildSignedReadHeaders());
 
       expect(res.status).toBe(200);
       expect(res.body).toHaveProperty('activity');

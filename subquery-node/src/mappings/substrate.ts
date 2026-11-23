@@ -4,7 +4,6 @@ import {
   makeEventId,
   safeNum,
   getOrCreateWalletSummary,
-  getOrCreatePairStats,
   getOrCreateDailyStats,
   dateToIsoDate,
 } from './utils'
@@ -98,16 +97,15 @@ async function handleGenericSwap(ctx: EventContext): Promise<void> {
     path: undefined,
   }).save()
 
+  // Raw amounts of unknown tokens are not aggregated: only the per-swap row
+  // above carries them.
   const wallet = await getOrCreateWalletSummary(trader, timestamp)
   wallet.totalSwapCount += 1
-  wallet.totalSwapVolumeIn += amountIn
-  wallet.totalSwapVolumeOut += amountOut
   wallet.lastActivityAt = timestamp
   await wallet.save()
 
   const day = await getOrCreateDailyStats(dateToIsoDate(timestamp))
   day.swapCount += BigInt(1)
-  day.swapVolumeUsd += amountIn
   await day.save()
 }
 
@@ -135,15 +133,8 @@ async function handleGenericLiquidityAdd(ctx: EventContext): Promise<void> {
   }).save()
 
   const wallet = await getOrCreateWalletSummary(provider, timestamp)
-  wallet.totalLiquidityAdded += amount0 + amount1
   wallet.lastActivityAt = timestamp
   await wallet.save()
-
-  if (pairSymbol) {
-    const pair = await getOrCreatePairStats(pairSymbol, timestamp)
-    pair.liquidityAddCount += BigInt(1)
-    await pair.save()
-  }
 
   const day = await getOrCreateDailyStats(dateToIsoDate(timestamp))
   day.liquidityEvents += BigInt(1)
@@ -174,15 +165,8 @@ async function handleGenericLiquidityRemove(ctx: EventContext): Promise<void> {
   }).save()
 
   const wallet = await getOrCreateWalletSummary(provider, timestamp)
-  wallet.totalLiquidityRemoved += amount0 + amount1
   wallet.lastActivityAt = timestamp
   await wallet.save()
-
-  if (pairSymbol) {
-    const pair = await getOrCreatePairStats(pairSymbol, timestamp)
-    pair.liquidityRemoveCount += BigInt(1)
-    await pair.save()
-  }
 
   const day = await getOrCreateDailyStats(dateToIsoDate(timestamp))
   day.liquidityEvents += BigInt(1)

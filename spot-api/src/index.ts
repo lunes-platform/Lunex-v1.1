@@ -227,8 +227,13 @@ app.use((req, res, next) => {
 
 // ─── HTTPS Enforcement (production) ──────────────────────────────
 // Redirect target is PUBLIC_API_ORIGIN, never the Host header (BE-22).
+// Requests accepted on INTERNAL_HTTP_PORT (private network only) are exempt.
 if (config.isProd) {
-  app.use(createHttpsEnforcer(config.publicApiOrigin));
+  app.use(
+    createHttpsEnforcer(config.publicApiOrigin, {
+      internalPort: config.internalHttpPort,
+    }),
+  );
 }
 
 // ─── HTTP Metrics Middleware ─────────────────────────────────────
@@ -415,6 +420,7 @@ app.use(errorHandler());
 
 // ─── Startup ─────────────────────────────────────────────────────
 let httpServer: ReturnType<typeof app.listen> | null = null;
+let internalHttpServer: ReturnType<typeof app.listen> | null = null;
 let wsServer: ReturnType<typeof createWebSocketServer> | null = null;
 let settlementRetryTimer: NodeJS.Timeout | null = null;
 let strategySyncTimer: NodeJS.Timeout | null = null;
@@ -474,6 +480,14 @@ async function main() {
       );
     });
 
+    if (config.internalHttpPort > 0) {
+      internalHttpServer = app.listen(config.internalHttpPort, () => {
+        log.info(
+          `Internal listener on port ${config.internalHttpPort} (private network only)`,
+        );
+      });
+    }
+
     wsServer = createWebSocketServer(config.wsPort);
   } catch (error) {
     log.error({ err: error }, 'Failed to start server');
@@ -488,6 +502,11 @@ async function shutdown(signal: string) {
   if (httpServer) {
     httpServer.close(() => {
       log.info('HTTP server closed');
+    });
+  }
+  if (internalHttpServer) {
+    internalHttpServer.close(() => {
+      log.info('Internal HTTP server closed');
     });
   }
 

@@ -1,6 +1,6 @@
 import express from 'express';
 import request from 'supertest';
-import { buildSignedQuery } from './authTestUtils';
+import { buildSignedReadHeaders } from './authTestUtils';
 
 const activityStore: Array<Record<string, unknown>> = [];
 
@@ -68,6 +68,8 @@ jest.mock('../../db', () => ({
       }),
       update: jest.fn().mockResolvedValue({}),
     },
+    // Daily trade limit: orders the agent placed in the last 24 hours.
+    order: { count: jest.fn().mockResolvedValue(0) },
   },
 }));
 
@@ -220,7 +222,8 @@ describe('Agent trade to copytrade activity flow', () => {
 
     const activityRes = await request(app)
       .get('/api/v1/copytrade/activity')
-      .query(buildSignedQuery('address', 'viewer-addr-123'));
+      .query({ address: 'viewer-addr-123' })
+      .set(buildSignedReadHeaders());
 
     expect(activityRes.status).toBe(200);
     expect(activityRes.body.activity).toHaveLength(1);

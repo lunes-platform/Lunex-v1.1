@@ -74,11 +74,14 @@ type TradeEvent @entity {
 type WalletSummary @entity {
   id: ID!                     # wallet address — updated in-place
   address: String!            @index
-  totalSwapCount: Int!
-  totalSwapVolumeIn: BigInt!
-  totalSwapVolumeOut: BigInt!
-  totalLiquidityAdded: BigInt!
-  totalLiquidityRemoved: BigInt!
+  totalSwapCount: Int!        # user-level swaps, each counted once
+  # The four amount totals below were raw sums across different tokens and are
+  # no longer written (always null). Per-token raw amounts live in
+  # WalletTokenStats.
+  totalSwapVolumeIn: BigInt
+  totalSwapVolumeOut: BigInt
+  totalLiquidityAdded: BigInt
+  totalLiquidityRemoved: BigInt
   totalVaultDeposited: BigInt!
   totalVaultWithdrawn: BigInt!
   totalTradeCount: Int!
@@ -90,22 +93,63 @@ type WalletSummary @entity {
 }
 
 type PairStats @entity {
-  id: ID!                     # pairSymbol — updated in-place
+  id: ID!                     # pair address (0x hex public key) — updated in-place
   pairSymbol: String!         @index
-  swapCount: BigInt!
-  volumeToken0: BigInt!
-  volumeToken1: BigInt!
+  pairAddress: String         @index
+  token0: String              # token addresses as registered by the factory
+  token1: String
+  swapCount: BigInt!          # pair-level swaps (one per Swap event emitted by the pair)
+  volumeToken0: BigInt!       # gross raw amount of token0 (in + out) traded through the pair
+  volumeToken1: BigInt!       # gross raw amount of token1 (in + out)
   liquidityAddCount: BigInt!
   liquidityRemoveCount: BigInt!
   lastSwapAt: Date
   firstSwapAt: Date
 }
 
+# Pairs registered by an allowlisted factory (PairCreated). Only these
+# addresses are accepted as pair event emitters.
+type Pair @entity {
+  id: ID!                     # pair address (0x hex public key)
+  factoryAddress: String!     @index
+  token0: String!             @index
+  token1: String!             @index
+  tokenKey: String!           @index   # "{lower token}_{higher token}" — order independent
+  pairSymbol: String!
+  pairIndex: BigInt           # factory pair counter at creation
+  createdAtBlock: BigInt!     @index
+  createdAt: Date!
+}
+
+# Raw per-token amounts for a wallet. Amounts of different tokens are never
+# added together.
+type WalletTokenStats @entity {
+  id: ID!                     # "{wallet}_{token}"
+  address: String!            @index
+  token: String!              @index
+  swapVolumeIn: BigInt!
+  swapVolumeOut: BigInt!
+  liquidityAdded: BigInt!
+  liquidityRemoved: BigInt!
+  lastActivityAt: Date!
+}
+
+# Raw per-token swap amounts for a UTC day (user-level swaps, each counted once).
+type DailyTokenStats @entity {
+  id: ID!                     # "{YYYY-MM-DD}_{token}"
+  date: String!               @index
+  token: String!              @index
+  swapVolumeIn: BigInt!
+  swapVolumeOut: BigInt!
+  swapCount: BigInt!          # swaps whose input token is this token
+  volumeUsd: BigInt           # null until a reliable price source exists
+}
+
 type DailyProtocolStats @entity {
   id: ID!                     # YYYY-MM-DD
   date: String!               @index
-  swapCount: BigInt!
-  swapVolumeUsd: BigInt!
+  swapCount: BigInt!          # user-level swaps, each counted once
+  swapVolumeUsd: BigInt       # null until a reliable price source exists
   uniqueTraders: Int!
   liquidityEvents: BigInt!
   vaultDeposits: BigInt!
@@ -184,6 +228,46 @@ type StakingEvent @entity {
   staker: String!               @index
   amount: BigInt
   rewardAmount: BigInt
-  lockPeriodSeconds: BigInt
+  lockPeriodSeconds: BigInt     # STAKE_CREATED: lock duration in seconds (lockPeriodMs / 1000)
+  lockPeriodMs: BigInt          # STAKE_CREATED: lock duration in milliseconds, as emitted
+  penalty: BigInt               # STAKE_WITHDRAWN: early-unstake penalty
   pendingRewardsBefore: BigInt  # claim only — for audit/observability
+}
+
+# ─── Staking governance: proposals and votes ────────────────────────────────
+type GovernanceEvent @entity {
+  id: ID!                       # blockNumber-extrinsicIndex-eventIndex
+  blockNumber: BigInt!          @index
+  timestamp: Date!              @index
+  extrinsicHash: String         @index
+  contractAddress: String!      @index
+  kind: String!                 # PROPOSAL_CREATED | VOTED | PROPOSAL_QUEUED | PROPOSAL_EXECUTED
+  proposalId: BigInt!           @index
+  actor: String                 @index   # proposer (PROPOSAL_CREATED) / voter (VOTED)
+  projectName: String           # PROPOSAL_CREATED
+  tokenAddress: String          # PROPOSAL_CREATED
+  votingDeadline: BigInt        # PROPOSAL_CREATED (contract timestamp units, ms)
+  votePower: BigInt             # VOTED
+  inFavor: Boolean              # VOTED
+  executionTime: BigInt         # PROPOSAL_QUEUED (contract timestamp units, ms)
+  approved: Boolean             # PROPOSAL_EXECUTED
+  votesFor: BigInt              # PROPOSAL_EXECUTED
+}
+
+# ─── Staking rewards: pool funding and distribution ─────────────────────────
+type StakingRewardsEvent @entity {
+  id: ID!                       # blockNumber-extrinsicIndex-eventIndex
+  blockNumber: BigInt!          @index
+  timestamp: Date!              @index
+  extrinsicHash: String         @index
+  contractAddress: String!      @index
+  kind: String!                 # TRADING_REWARDS_FUNDED | APY_REWARDS_FUNDED | TRADING_REWARDS_DISTRIBUTED | DISTRIBUTION_PROGRESS
+  funder: String                @index   # APY_REWARDS_FUNDED
+  amount: BigInt                # funded / distributed total
+  stakersCount: BigInt          # TRADING_REWARDS_DISTRIBUTED
+  processedStakers: BigInt      # DISTRIBUTION_PROGRESS
+  rewardsDistributed: BigInt    # DISTRIBUTION_PROGRESS
+  startIndex: BigInt            # DISTRIBUTION_PROGRESS
+  endIndex: BigInt              # DISTRIBUTION_PROGRESS
+  isComplete: Boolean           # DISTRIBUTION_PROGRESS
 }

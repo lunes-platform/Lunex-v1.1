@@ -106,6 +106,16 @@ const Box = styled.span<{ $on: boolean }>`
   }
 `
 
+const Alert = styled.div`
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 93, 105, 0.45);
+  background: rgba(255, 40, 76, 0.08);
+  color: #fff;
+  font-size: 13px;
+  line-height: 1.45;
+`
+
 const Fine = styled.p`
   font-size: 12px;
   line-height: 1.5;
@@ -133,6 +143,12 @@ type Props = {
   danger: boolean
   /** null while the allowance is being checked. */
   needsApproval: boolean | null
+  /** Hard stop shown above Confirm (e.g. not enough LUNES for the fee). */
+  blockedReason?: string | null
+  /** Result of the last confirm attempt that did not sign (e.g. price moved). */
+  notice?: string | null
+  /** Confirm is re-quoting the price. */
+  busy?: boolean
 }
 
 const ReviewSwap: React.FC<Props> = ({
@@ -149,13 +165,16 @@ const ReviewSwap: React.FC<Props> = ({
   minOutLabel,
   riskText,
   danger,
-  needsApproval
+  needsApproval,
+  blockedReason = null,
+  notice = null,
+  busy = false
 }) => {
   const [ack, setAck] = useState(false)
   useEffect(() => {
     if (open) setAck(false)
   }, [open])
-  const blocked = !!riskText && !ack
+  const blocked = (!!riskText && !ack) || !!blockedReason || busy
 
   return (
     <Dialog open={open} onClose={onClose} title="Review swap" width={440}>
@@ -204,6 +223,9 @@ const ReviewSwap: React.FC<Props> = ({
           ? ` First swap with ${from.acronym} also asks you to approve spending.`
           : ''}
       </Fine>
+      {(blockedReason || notice) && (
+        <Alert role="alert">{blockedReason || notice}</Alert>
+      )}
       <Button
         size="xl"
         block
@@ -211,7 +233,7 @@ const ReviewSwap: React.FC<Props> = ({
         disabled={blocked}
         onClick={() => !blocked && onConfirm()}
       >
-        Confirm swap
+        {busy ? 'Checking the latest price…' : 'Confirm swap'}
       </Button>
     </Dialog>
   )

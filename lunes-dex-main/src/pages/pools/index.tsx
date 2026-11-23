@@ -225,6 +225,16 @@ type Row = {
   mine?: PoolPosition
 }
 
+const NO_DATA = '—'
+const usdOrDash = (n: number | null | undefined) =>
+  n === null || n === undefined ? NO_DATA : usd(n)
+const VOLUME_TIP =
+  'No reliable 24h volume source yet. Shown as a dash instead of a made-up number.'
+const APR_TIP =
+  'APR is derived from 24h volume, which has no reliable source yet.'
+const TVL_TIP = 'Neither token of this pool has a USD price.'
+const plural = (n: number, w: string) => `${n} ${w}${n === 1 ? '' : 's'}`
+
 const Pools: React.FC = () => {
   const navigate = useNavigate()
   const sdk = useSDK()
@@ -252,9 +262,22 @@ const Pools: React.FC = () => {
       .filter(r => tab === 'all' || !!r.mine)
   }, [pools, search, tab, positions, connected])
 
-  const tvl = pools.reduce((a, p) => a + p.liquidity, 0)
-  const vol = pools.reduce((a, p) => a + p.volume24h, 0)
-  const myLiq = Object.values(positions).reduce((a, p) => a + p.valueUsd, 0)
+  // Aggregates cover only what is known; unknown stays a dash.
+  const priced = pools.filter(p => p.tvlUsd !== null)
+  const unpriced = pools.length - priced.length
+  const tvl = priced.length
+    ? priced.reduce((a, p) => a + (p.tvlUsd as number), 0)
+    : null
+  const withVolume = pools.filter(p => p.volume24h !== null)
+  const vol =
+    pools.length > 0 && withVolume.length === pools.length
+      ? withVolume.reduce((a, p) => a + (p.volume24h as number), 0)
+      : null
+  const myPriced = Object.values(positions).filter(p => p.valueUsd !== null)
+  const myUnpriced = Object.values(positions).length - myPriced.length
+  const myLiq = myPriced.length
+    ? myPriced.reduce((a, p) => a + (p.valueUsd as number), 0)
+    : null
 
   const loading = isLoading || (tab === 'mine' && connected && positionsLoading)
   const mineNoConn = tab === 'mine' && !connected
@@ -271,9 +294,20 @@ const Pools: React.FC = () => {
 
   const sub = (r: Row) =>
     r.mine ? (
-      <small className="mine">Your position · {usd(r.mine.valueUsd)}</small>
+      <small className="mine">
+        Your position · {usdOrDash(r.mine.valueUsd)}
+      </small>
     ) : (
-      <small>Fee {r.pool.fee}</small>
+      <small
+        title={
+          r.pool.verified
+            ? undefined
+            : 'At least one token of this pool is not in the Lunex token list.'
+        }
+      >
+        Fee {r.pool.fee}
+        {r.pool.verified ? '' : ' · Unlisted token'}
+      </small>
     )
 
   const icons = (p: Pool, ring: string) => (
@@ -290,6 +324,15 @@ const Pools: React.FC = () => {
       />
     </Icons>
   )
+
+  const aprCell = (p: Pool) =>
+    p.apr === null ? (
+      <Apr title={APR_TIP} style={{ color: C.muted }}>
+        {NO_DATA}
+      </Apr>
+    ) : (
+      <Apr>{p.apr.toFixed(1)}%</Apr>
+    )
 
   let empty: {
     title: string
@@ -346,9 +389,19 @@ const Pools: React.FC = () => {
       <Stats>
         <SmallStat>
           <StatLabel>Total value locked</StatLabel>
-          <StatValue>
+          <StatValue
+            title={
+              tvl !== null && unpriced > 0
+                ? `Excludes ${plural(unpriced, 'pool')} without a USD price.`
+                : tvl === null && pools.length > 0
+                  ? TVL_TIP
+                  : undefined
+            }
+          >
             {isLoading ? (
               <SkeletonLine $w="70%" $h={24} />
+            ) : tvl === null ? (
+              NO_DATA
             ) : (
               <AnimatedNumber text={usd(tvl)} />
             )}
@@ -356,9 +409,11 @@ const Pools: React.FC = () => {
         </SmallStat>
         <SmallStat>
           <StatLabel>Volume, last 24h</StatLabel>
-          <StatValue>
+          <StatValue title={vol === null ? VOLUME_TIP : undefined}>
             {isLoading ? (
               <SkeletonLine $w="70%" $h={24} />
+            ) : vol === null ? (
+              NO_DATA
             ) : (
               <AnimatedNumber text={usd(vol)} />
             )}
@@ -366,8 +421,19 @@ const Pools: React.FC = () => {
         </SmallStat>
         <SmallStat>
           <StatLabel>Your liquidity</StatLabel>
-          <StatValue style={{ color: connected ? C.success : C.muted }}>
-            {connected ? <AnimatedNumber text={usd(myLiq)} /> : '—'}
+          <StatValue
+            style={{ color: connected && myLiq !== null ? C.success : C.muted }}
+            title={
+              connected && myUnpriced > 0
+                ? `Excludes ${plural(myUnpriced, 'position')} without a USD price.`
+                : undefined
+            }
+          >
+            {connected && myLiq !== null ? (
+              <AnimatedNumber text={usd(myLiq)} />
+            ) : (
+              NO_DATA
+            )}
           </StatValue>
         </SmallStat>
       </Stats>
@@ -438,14 +504,16 @@ const Pools: React.FC = () => {
                     </b>
                     {sub(r)}
                   </PairName>
-                  <Apr>{r.pool.apr.toFixed(1)}%</Apr>
+                  {aprCell(r.pool)}
                 </PairCell>
                 <CardMeta>
-                  <span>
-                    TVL <b>{usd(r.pool.liquidity)}</b>
+                  <span title={r.pool.tvlUsd === null ? TVL_TIP : undefined}>
+                    TVL <b>{usdOrDash(r.pool.tvlUsd)}</b>
                   </span>
-                  <span>
-                    24h <b>{usd(r.pool.volume24h)}</b>
+                  <span
+                    title={r.pool.volume24h === null ? VOLUME_TIP : undefined}
+                  >
+                    24h <b>{usdOrDash(r.pool.volume24h)}</b>
                   </span>
                 </CardMeta>
                 <Actions>
@@ -488,9 +556,19 @@ const Pools: React.FC = () => {
                     {sub(r)}
                   </PairName>
                 </PairCell>
-                <span className="num">{usd(r.pool.liquidity)}</span>
-                <span className="num">{usd(r.pool.volume24h)}</span>
-                <Apr>{r.pool.apr.toFixed(1)}%</Apr>
+                <span
+                  className="num"
+                  title={r.pool.tvlUsd === null ? TVL_TIP : undefined}
+                >
+                  {usdOrDash(r.pool.tvlUsd)}
+                </span>
+                <span
+                  className="num"
+                  title={r.pool.volume24h === null ? VOLUME_TIP : undefined}
+                >
+                  {usdOrDash(r.pool.volume24h)}
+                </span>
+                {aprCell(r.pool)}
                 <Actions>
                   <Button
                     variant="secondary"

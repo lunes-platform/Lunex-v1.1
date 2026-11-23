@@ -8,12 +8,82 @@
 # and nothing else (no docker group, no `sudo docker`, which is root-equivalent).
 #
 # Usage (arguments are validated; nothing is passed through to docker):
-#   lunex-deploy sandbox <image-tag>   pull + migrate + rolling update (sandbox)
-#   lunex-deploy prod    <image-tag>   pull + migrate + rolling update (prod)
-#   lunex-deploy rollback              redeploy the previous immutable prod tag
+#   lunex-deploy sandbox <image-tag>   update the sandbox stack to <image-tag>
+#   lunex-deploy prod    <image-tag>   update the production stack to <image-tag>
+#   lunex-deploy rollback              return production to the previous
+#                                      known-good tag recorded by this script
+#   lunex-deploy status                print the recorded tags (read-only)
 #
-# Fixed inputs: compose files and env files under $APP_DIR; registry and image
-# prefix come from the root-owned /etc/lunex/deploy.env, never from the caller.
+# <image-tag> is the git commit the image was built from (7-40 hex). The same
+# commit is checked out in /opt/lunex before any file from it is used, so the
+# compose files, nginx template, alert rules and backup script always match
+# the images being released.
+#
+# Fixed inputs: compose files and env files under $APP_DIR; registry, image
+# prefix and public host names come from the root-owned /etc/lunex/deploy.env,
+# never from the caller.
+#
+# -----------------------------------------------------------------------------
+# Order of a deploy (prod and sandbox):
+#   1. preflight   fetch + check out the exact commit (it must be reachable from
+#                  origin/main for prod; origin/main or origin/develop for
+#                  sandbox), render the compose model, validate the edge config
+#                  when it changed. Nothing running is touched yet.
+#   2. pull        pull the images for the tag.
+#   3. gate        refuse (before touching the schema) when a pending migration
+#                  contains a contracting change, see the rule below.
+#   4. backup      logical dump of the database; the deploy stops if it fails.
+#   5. migrate     one-off `prisma migrate deploy` in the new image.
+#   6. start       start the new api image; then relayer, frontend, (admin when
+#                  it is already running) and the edge.
+#   7. health      the api is probed from inside the compose network (the api
+#                  has no published port) and the body must report status ok;
+#                  after the edge is up the published path (TLS on this host)
+#                  is probed the same way.
+#   8. on any failure after step 6, the release goes back as a whole: the
+#                  checkout returns to the commit of the known-good tag (the
+#                  commit seen before this run only when that tag has no
+#                  commit), the PREVIOUS KNOWN-GOOD tag recorded in $STATE_DIR
+#                  (never an arbitrary local image) is started with the files of
+#                  that commit (admin console included when this run had updated
+#                  it), the config groups of that commit are re-applied (the
+#                  failed commit may already have recreated nginx), and the
+#                  published path must answer ok again. Only then is the
+#                  rollback reported as complete; otherwise the report says the
+#                  rollback did NOT complete. The script exits non-zero in both
+#                  cases. last_good / previous_good are not changed by it.
+#                  The database is NOT restored automatically: the schema rule
+#                  below is what makes the previous image safe on the new schema.
+#                  The path of the pre-deploy dump is printed for a manual restore.
+#   9. on success the tag becomes the new known-good one; the one it replaced
+#      is kept as the rollback target.
+#
+# MIGRATION RULE (expand / contract). A migration that ships with a release
+# must be backward compatible with the image that is running before it: it may
+# add tables, add nullable columns or columns with a default, add indexes and
+# widen constraints. It must not drop or rename anything, change a column type,
+# set NOT NULL, or add a NOT NULL column without a default. Such a change is
+# delivered in two releases: first the release that no longer needs the old
+# shape (expand), then, after it is known-good, the release that removes it
+# (contract). The gate in step 3 enforces this on the pending migrations and
+# stops the deploy before migrating, and it fails closed: if it cannot list the
+# applied or the shipped migrations it stops too. The only exception is a
+# migration name listed by root in /etc/lunex/contract-migrations.allow (one name
+# per line): the CI user cannot create that file. A change of column type is
+# flagged even when it only widens the type (for example a larger numeric
+# precision): after review, root lists that migration name before the release
+# that carries it is deployed. Every rule is applied to each clause of a
+# statement (the pieces between top-level commas of one ALTER TABLE), so a
+# harmless clause never excuses a contracting one next to it. The gate reads the SQL of the migrations; it is a
+# safety net, not a proof: hand-written data rewrites and new unique or foreign
+# key constraints on existing tables still need a reviewer.
+#
+# State (root only, /var/lib/lunex-deploy): <stack>.last_good,
+# <stack>.previous_good, cfg-<group> (hash of the config files last applied),
+# backups/. A single lock serialises deploys and rollbacks. The checkout in
+# /opt/lunex is shared by both stacks: after a sandbox run it is returned to the
+# commit of the production known-good release, because production mounts single
+# files from it.
 # =============================================================================
 set -euo pipefail
 umask 077
@@ -21,7 +91,25 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 die() { echo "lunex-deploy: $*" >&2; exit 2; }
 
+loud() {
+  {
+    echo
+    echo "################################################################"
+    local line
+    for line in "$@"; do echo "# $line"; done
+    echo "################################################################"
+    echo
+  } >&2
+}
+
 CONF=/etc/lunex/deploy.env
+STATE_DIR=/var/lib/lunex-deploy
+CONTRACT_ALLOW_FILE=/etc/lunex/contract-migrations.allow
+HEALTH_TRIES=24
+HEALTH_INTERVAL=5
+KEEP_BACKUPS=10
+KEEP_IMAGE_TAGS=5
+
 [[ -f "$CONF" ]] || die "missing $CONF"
 # Refuse a config anyone but root could have written.
 [[ "$(stat -c '%u' "$CONF")" == "0" ]] || die "$CONF must be owned by root"
@@ -30,86 +118,687 @@ CONF=/etc/lunex/deploy.env
 APP_DIR=/opt/lunex
 REGISTRY=ghcr.io
 IMAGE_PREFIX=
+PUBLIC_HOST=lunex.lunes.io
+SANDBOX_HOST=lunex-sandbox.lunes.io
 # shellcheck disable=SC1090
 source "$CONF"
 [[ "$REGISTRY" =~ ^[a-z0-9.-]+(:[0-9]+)?$ ]] || die "bad REGISTRY in $CONF"
 [[ "$IMAGE_PREFIX" =~ ^[a-z0-9._/-]+$ ]] || die "bad IMAGE_PREFIX in $CONF"
+[[ "$PUBLIC_HOST" =~ ^[a-z0-9.-]+$ ]] || die "bad PUBLIC_HOST in $CONF"
+[[ "$SANDBOX_HOST" =~ ^[a-z0-9.-]+$ ]] || die "bad SANDBOX_HOST in $CONF"
 [[ "$APP_DIR" == /opt/lunex ]] || die "APP_DIR is fixed to /opt/lunex"
 export REGISTRY IMAGE_PREFIX
 
-PROD=(-f "$APP_DIR/docker/docker-compose.prod.yml")
+PROD=(-f "$APP_DIR/docker/docker-compose.prod.yml"
+      --env-file "$APP_DIR/docker/.env.prod")
 SANDBOX=(-f "$APP_DIR/docker/docker-compose.prod.yml"
          -f "$APP_DIR/docker/docker-compose.sandbox.yml"
          --env-file "$APP_DIR/docker/.env.prod"
-         --env-file "$APP_DIR/docker/.env.sandbox")
+         --env-file "$APP_DIR/docker/.env.sandbox"
+         --profile sandbox)
 
 valid_tag() { [[ "$1" =~ ^[0-9a-f]{7,40}$ ]] || die "image tag must be a git sha (7-40 hex)"; }
 
-wait_healthy() { # <port> <label>
-  for i in $(seq 1 12); do
-    if curl -sf "http://127.0.0.1:$1/health" >/dev/null; then
-      echo "✅ $2 healthy (attempt $i)"; return 0
+# ── Per-stack settings ───────────────────────────────────────────────────────
+STACK=""
+MODE=""
+API_SVC=""; API_PORT=""; PG_SVC=""; HOST=""
+FIRST_SVCS=""; REST_SVCS=""
+
+select_stack() {
+  STACK="$1"
+  case "$STACK" in
+    prod)
+      API_SVC=api; API_PORT=4000; PG_SVC=postgres; HOST="$PUBLIC_HOST"
+      FIRST_SVCS="api"; REST_SVCS="listing-relayer frontend"
+      ;;
+    sandbox)
+      API_SVC=sandbox-api; API_PORT=4010; PG_SVC=sandbox-postgres; HOST="$SANDBOX_HOST"
+      FIRST_SVCS="sandbox-api"; REST_SVCS="sandbox-frontend"
+      ;;
+  esac
+}
+
+dc() {
+  if [[ "$STACK" == "prod" ]]; then
+    docker compose "${PROD[@]}" "$@"
+  else
+    docker compose "${SANDBOX[@]}" "$@"
+  fi
+}
+
+# nginx is shared by both stacks: when the sandbox overlay is provisioned it
+# must always be (re)created with the overlay, or it loses the sandbox network.
+nginx_dc() {
+  if [[ -f "$APP_DIR/docker/.env.sandbox" ]]; then
+    docker compose "${SANDBOX[@]}" "$@"
+  else
+    docker compose "${PROD[@]}" "$@"
+  fi
+}
+
+# ── State ────────────────────────────────────────────────────────────────────
+state_read() { # <name>  (empty when unset)
+  local f="$STATE_DIR/$1"
+  if [[ -f "$f" ]]; then tr -d '[:space:]' < "$f"; fi
+}
+state_write() { # <name> <value>
+  local f="$STATE_DIR/$1"
+  printf '%s\n' "$2" > "$f.tmp"
+  mv -f "$f.tmp" "$f"
+}
+tag_state() { # <key> -> value only when it looks like a tag
+  local v
+  v="$(state_read "$STACK.$1")"
+  if [[ "$v" =~ ^[0-9a-f]{7,40}$ ]]; then printf '%s' "$v"; fi
+}
+
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi
+}
+
+# ── Git checkout (runs as the owner of the checkout, never as root) ──────────
+REPO_OWNER=""; REPO_HOME=""
+init_repo() {
+  [[ -d "$APP_DIR/.git" ]] || die "$APP_DIR is not a git checkout"
+  REPO_OWNER="$(stat -c '%U' "$APP_DIR/.git")"
+  [[ "$REPO_OWNER" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "unexpected owner of $APP_DIR/.git"
+  REPO_HOME="$(getent passwd "$REPO_OWNER" | cut -d: -f6)"
+  [[ -n "$REPO_HOME" ]] || die "no home directory for $REPO_OWNER"
+}
+git_repo() {
+  runuser -u "$REPO_OWNER" -- env HOME="$REPO_HOME" GIT_TERMINAL_PROMPT=0 \
+    git -c "safe.directory=$APP_DIR" -C "$APP_DIR" "$@"
+}
+
+CHECKOUT_PREV=""   # commit that was checked out before this run moved it
+COMMIT=""
+
+# Resolve <tag> to a commit that is reachable from an allowed branch and make
+# it the checked-out commit.
+sync_checkout() { # <tag>
+  local tag="$1" commit
+  git_repo fetch --quiet --prune --no-tags origin '+refs/heads/main:refs/remotes/origin/main'
+  if [[ "$STACK" == "sandbox" ]]; then
+    git_repo fetch --quiet --prune --no-tags origin '+refs/heads/develop:refs/remotes/origin/develop' || true
+  fi
+  commit="$(git_repo rev-parse --verify --quiet "${tag}^{commit}")" \
+    || die "no commit matches image tag ${tag} (not fetched, or ambiguous)"
+  [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || die "unexpected rev-parse output for ${tag}"
+  if ! git_repo merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+    if [[ "$STACK" == "prod" ]]; then
+      die "commit ${commit} is not reachable from origin/main: refusing to deploy it to production"
     fi
-    sleep 5
+    git_repo merge-base --is-ancestor "$commit" refs/remotes/origin/develop 2>/dev/null \
+      || die "commit ${commit} is not reachable from origin/main or origin/develop"
+  fi
+  CHECKOUT_PREV="$(git_repo rev-parse HEAD)"
+  COMMIT="$commit"
+  git_repo checkout --quiet --detach "$commit"
+  echo "checkout: ${CHECKOUT_PREV:0:12} -> ${commit:0:12}"
+}
+
+# Best effort: used on the failure path, where the images matter more.
+restore_checkout() { # <commit>
+  [[ -n "$1" ]] || return 0
+  git_repo checkout --quiet --detach "$1" \
+    || echo "WARNING: could not restore the checkout to ${1:0:12}" >&2
+}
+
+# ── Health probes ────────────────────────────────────────────────────────────
+# The api publishes no host port: it is probed from inside the compose network
+# and the body must say status ok (a redirect or an empty 200 is not a pass).
+api_healthy() {
+  local body
+  body="$(dc exec -T "$API_SVC" wget -qO- "http://127.0.0.1:${API_PORT}/health" 2>/dev/null)" || return 1
+  printf '%s' "$body" | jq -e '.status == "ok"' >/dev/null 2>&1
+}
+
+# The path users take: TLS on this host through nginx, certificate verified,
+# status 200 and a body that says ok.
+published_healthy() {
+  local tmp code rc
+  tmp="$(mktemp)"
+  code="$(curl -sS -o "$tmp" -w '%{http_code}' --max-time 10 \
+    --resolve "${HOST}:443:127.0.0.1" "https://${HOST}/health" 2>/dev/null)" || { rm -f "$tmp"; return 1; }
+  rc=1
+  if [[ "$code" == "200" ]] && jq -e '.status == "ok"' "$tmp" >/dev/null 2>&1; then rc=0; fi
+  rm -f "$tmp"
+  return $rc
+}
+
+frontend_serving() {
+  dc exec -T "$1" wget -qO- "http://127.0.0.1/" >/dev/null 2>&1
+}
+
+container_ready() { # <service>: healthy, or running when it has no healthcheck
+  local cid st
+  cid="$(dc ps -q "$1" 2>/dev/null | head -1)"
+  [[ -n "$cid" ]] || return 1
+  st="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$cid" 2>/dev/null)" || return 1
+  [[ "$st" == "healthy" || "$st" == "running" ]]
+}
+
+wait_until() { # <label> <command...>
+  local label="$1" i
+  shift
+  for i in $(seq 1 "$HEALTH_TRIES"); do
+    if "$@"; then
+      echo "ok: ${label} (attempt ${i})"
+      return 0
+    fi
+    sleep "$HEALTH_INTERVAL"
   done
-  echo "❌ $2 health check failed" >&2
+  echo "FAILED: ${label} did not become healthy" >&2
   return 1
 }
 
+# ── Config files mounted from the checkout ───────────────────────────────────
+# Single-file bind mounts keep pointing at the old inode after a checkout
+# replaces the file, so a service only sees new content when it is recreated.
+# Each group stores the hash of the files last applied; a different hash
+# recreates the service (only when it exists).
+cfg_table() { # name:service:paths
+  cat <<'EOF'
+nginx:nginx:docker/nginx.prod.conf docker/snippets
+prometheus:prometheus:docker/prometheus.yml docker/alert-rules.yml
+alertmanager:alertmanager:docker/alertmanager.yml
+blackbox:blackbox-exporter:docker/blackbox-exporter.yml
+pgexporter:postgres-exporter:docker/postgres-exporter-queries.yml
+loki:loki:docker/loki-config.yml
+backup:db-backup:docker/backup.sh
+subquery:subquery-node:subquery-node
+EOF
+}
+cfg_hash() { # <commit> <paths>
+  # shellcheck disable=SC2086
+  git_repo ls-tree -r "$1" -- $2 | sha256
+}
+cfg_changed() { # <commit> <group> <paths>
+  [[ "$(cfg_hash "$1" "$3")" != "$(state_read "cfg-$2")" ]]
+}
+
+validate_nginx() {
+  nginx_dc run --rm --no-deps -T --entrypoint sh nginx \
+    -c '/docker-entrypoint.d/20-envsubst-on-templates.sh >/dev/null && nginx -t'
+}
+
+# Apply every changed config group of <commit> (prod only). Every step reports
+# its failure to the caller: this runs both on the deploy path (errexit) and on
+# the automatic rollback path, which runs under `if` where errexit is off.
+apply_config() { # <commit>
+  local commit="$1" force="${2:-}" name svc paths
+  while IFS=: read -r name svc paths; do
+    [[ -n "$name" ]] || continue
+    if ! cfg_changed "$commit" "$name" "$paths" && ! [[ "$force" == force-nginx && "$name" == nginx ]]; then continue; fi
+    # </dev/null: docker must not consume the group list read by this loop.
+    if [[ "$name" == "nginx" ]]; then
+      nginx_dc up -d --force-recreate --no-deps nginx </dev/null || return 1
+    elif [[ -n "$(dc ps -q "$svc" 2>/dev/null </dev/null | head -1)" ]]; then
+      dc up -d --force-recreate --no-deps "$svc" </dev/null || return 1
+    fi
+    state_write "cfg-$name" "$(cfg_hash "$commit" "$paths")" || return 1
+    echo "config applied: ${name}"
+  done < <(cfg_table)
+  # Certificates are renewed in place: a reload picks them up.
+  nginx_dc exec -T nginx nginx -t || return 1
+  nginx_dc exec -T nginx nginx -s reload || return 1
+}
+
+# ── Database ─────────────────────────────────────────────────────────────────
+BACKUP_FILE=""
+backup_db() {
+  local stamp file
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+  file="$BACKUP_DIR/${STACK}-${stamp}-pre-${IMAGE_TAG}.dump"
+  dc exec -T "$PG_SVC" sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > "${file}.partial"
+  [[ -s "${file}.partial" ]] || { rm -f "${file}.partial"; echo "backup is empty" >&2; return 1; }
+  dc exec -T "$PG_SVC" pg_restore --list < "${file}.partial" >/dev/null \
+    || { rm -f "${file}.partial"; echo "backup is not a readable archive" >&2; return 1; }
+  mv -f "${file}.partial" "$file"
+  BACKUP_FILE="$file"
+  echo "backup: $file ($(wc -c < "$file" | tr -d ' ') bytes)"
+  # shellcheck disable=SC2012
+  ls -1t "$BACKUP_DIR/${STACK}-"*.dump 2>/dev/null | tail -n +$((KEEP_BACKUPS + 1)) | while read -r old; do rm -f "$old"; done
+}
+
+# Pending migrations of the NEW image that contain a contracting statement.
+# Prints "<migration> <reason>" per offending migration.
+#
+# The gate FAILS CLOSED. It runs inside a command substitution, where errexit
+# does not apply, so every step checks its own exit status and the caller treats
+# a non-zero return as "stop before migrating". The only way to skip the check is
+# a database that positively reports it has no migrations table yet (first
+# deploy: there is no previous release to stay compatible with). A failing
+# query, an empty or unmarked migrations listing, or an unexpected answer is an
+# error, never "nothing to check".
+contracting_migrations() {
+  local has applied dump
+  has="$(dc exec -T "$PG_SVC" sh -c \
+    'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At -c "select to_regclass('"'"'public._prisma_migrations'"'"') is not null"' | tr -d '[:space:]')" || {
+    echo "migration gate: could not query the database for the migrations table" >&2
+    return 1
+  }
+  case "$has" in
+    f)
+      echo "migration gate: no migrations table yet, skipping" >&2
+      return 0
+      ;;
+    t) ;;
+    *)
+      echo "migration gate: unexpected answer from the database (${has:-empty})" >&2
+      return 1
+      ;;
+  esac
+  applied="$(dc exec -T "$PG_SVC" sh -c \
+    'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At -c "select migration_name from _prisma_migrations where finished_at is not null"')" || {
+    echo "migration gate: could not list the applied migrations" >&2
+    return 1
+  }
+  dump="$(dc run --rm --no-deps -T --entrypoint sh "$API_SVC" -c \
+    'for d in prisma/migrations/*/; do n=$(basename "$d"); if [ -f "$d/migration.sql" ]; then echo "-- LUNEX-MIGRATION $n"; cat "$d/migration.sql" || exit 1; fi; done')" || {
+    echo "migration gate: could not read the migrations shipped in the ${API_SVC} image" >&2
+    return 1
+  }
+  if [[ "$dump" != *"-- LUNEX-MIGRATION "* ]]; then
+    echo "migration gate: the ${API_SVC} image listed no migrations" >&2
+    return 1
+  fi
+  printf '%s\n' "$dump" | APPLIED="$applied" awk '
+    BEGIN { n = split(ENVIRON["APPLIED"], a, "\n"); for (i = 1; i <= n; i++) done[a[i]] = 1 }
+    # Split s at sep, ignoring separators inside quotes and, when paren is set,
+    # inside parentheses (so NUMERIC(57,18) and CHECK(...) stay whole).
+    # Single quote is written as the octal escape: this program lives in a
+    # single-quoted shell string.
+    function split_top(s, out, sep, paren,   n, i, c, d, q, cur) {
+      n = 0; d = 0; q = ""; cur = ""
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (q != "") { if (c == q) q = "" }
+        else if (c == "\047" || c == "\"") q = c
+        else if (paren && c == "(") d++
+        else if (paren && c == ")") { if (d > 0) d-- }
+        else if (c == sep && d == 0) { out[++n] = cur; cur = ""; continue }
+        cur = cur c
+      }
+      out[++n] = cur
+      return n
+    }
+    # Reason a single clause of a statement contracts the schema, or "".
+    # A clause is what sits between top-level commas of one ALTER TABLE: every
+    # rule is judged on its own clause, so a harmless clause never excuses its
+    # neighbour. alter is 1 when the statement is an ALTER TABLE.
+    function clause_reason(c, alter,   x) {
+      x = c
+      gsub(/(^| )DROP (INDEX|NOT NULL)/, " ", x)
+      if (x ~ /(^| )DROP /) return "drops an object"
+      if (c ~ /TRUNCATE/) return "truncates a table"
+      if (c ~ /(^| )DELETE FROM/) return "deletes rows"
+      if (c ~ /RENAME/) return "renames an object"
+      if (c ~ /ALTER COLUMN [^,]* TYPE/ || c ~ /(^| )ALTER [^ ,]+ (SET DATA )?TYPE/) return "changes a column type"
+      if (c ~ /SET NOT NULL/) return "sets NOT NULL"
+      if (alter && c ~ /(^| )ADD / && c !~ /(^| )ADD (CONSTRAINT|PRIMARY|FOREIGN|UNIQUE|CHECK|EXCLUDE)( |$)/ && c ~ /NOT NULL/ && c !~ /DEFAULT/) return "adds a NOT NULL column without a default"
+      return ""
+    }
+    function flush(   s, u, r, m, j, k, nc, alter) {
+      if (name == "" || (name in done)) { buf = ""; return }
+      s = buf; gsub(/--[^\n]*/, "", s); u = toupper(s); gsub(/[ \t\n]+/, " ", u)
+      m = split_top(u, st, ";", 0)
+      for (j = 1; j <= m && r == ""; j++) {
+        alter = (st[j] ~ /^ ?ALTER TABLE /)
+        nc = split_top(st[j], cl, ",", 1)
+        for (k = 1; k <= nc && r == ""; k++) r = clause_reason(cl[k], alter)
+      }
+      if (r != "") print name " " r
+      buf = ""
+    }
+    /^-- LUNEX-MIGRATION / { flush(); name = $3; next }
+    { buf = buf $0 "\n" }
+    END { flush() }
+  ' || {
+    echo "migration gate: the migration analysis failed" >&2
+    return 1
+  }
+}
+
+migration_gate() {
+  local offenders line name allowed
+  offenders="$(contracting_migrations)" || {
+    loud "DEPLOY STOPPED BEFORE MIGRATING" \
+      "The migration gate could not establish which migrations are pending" \
+      "or what they change, so it cannot vouch for them (see the lines above)." \
+      "Nothing was migrated and no container was replaced."
+    return 1
+  }
+  [[ -n "$offenders" ]] || { echo "migration gate: pending migrations are expand-only"; return 0; }
+  while read -r line; do
+    [[ -n "$line" ]] || continue
+    name="${line%% *}"
+    allowed=0
+    if [[ -f "$CONTRACT_ALLOW_FILE" ]] \
+       && [[ "$(stat -c '%u' "$CONTRACT_ALLOW_FILE")" == "0" ]] \
+       && [[ "$(stat -c '%a' "$CONTRACT_ALLOW_FILE")" =~ ^[0-7][0-5][0-5]$ ]] \
+       && grep -qxF "$name" "$CONTRACT_ALLOW_FILE"; then
+      allowed=1
+    fi
+    if (( allowed )); then
+      echo "migration gate: ${name} is a contracting change approved in ${CONTRACT_ALLOW_FILE}"
+    else
+      loud "DEPLOY STOPPED BEFORE MIGRATING" \
+        "Pending migration ${name}: ${line#* }." \
+        "The previous image must keep working on the migrated schema." \
+        "Ship the expand step first and the contract step in a later release," \
+        "or have root list the migration in ${CONTRACT_ALLOW_FILE}."
+      return 1
+    fi
+  done <<< "$offenders"
+}
+
+# ── Failure handling ─────────────────────────────────────────────────────────
+IMAGES_CHANGED=0
+DEPLOY_DONE=0     # the new tag is recorded as known-good: nothing is rolled back any more
+ADMIN_UPDATED=0   # the admin console was started on the new tag in this run
+LAST_GOOD=""
+APP_SVCS=""
+
+# Put the stack back on the recorded known-good tag AND on the files that
+# belong to it, then prove it with the same checks a deploy has to pass. Runs
+# from the EXIT trap (errexit off, and inside `if`): every step reports its own
+# failure. Returns 0 only when the published path answers ok again.
+#   1. the checkout goes back first, so every compose/nginx/alert file used
+#      below is the one of the restored release, not of the failed commit;
+#   2. the images of the known-good tag are started (api first, then the rest,
+#      and the admin console when this run had updated it);
+#   3. prod: the config groups are re-applied for the restored commit (the
+#      failed commit may already have recreated nginx and recorded its hashes);
+#      sandbox: the shared edge is started with the overlay;
+#   4. the published path is probed.
+# last_good / previous_good are NOT touched: the failed tag was never recorded.
+restore_known_good() {
+  local target_commit
+  if [[ -z "$LAST_GOOD" ]]; then
+    loud "NO KNOWN-GOOD TAG IS RECORDED FOR ${STACK}" \
+      "The stack is left on the failing release (${IMAGE_TAG:-unknown})." \
+      "Redeploy a tag you trust: lunex-deploy ${STACK} <tag>"
+    return 1
+  fi
+  echo "rolling ${STACK} back to the recorded known-good tag ${LAST_GOOD}" >&2
+  export IMAGE_TAG="$LAST_GOOD"
+
+  # The files are those of the known-good release itself, never whatever the
+  # shared checkout happened to hold before this run (a killed sandbox run may
+  # have left it on another commit). The commit seen before this run is only the
+  # fallback when the tag does not resolve to a commit.
+  target_commit="$(git_repo rev-parse --verify --quiet "${LAST_GOOD}^{commit}")" || target_commit="$CHECKOUT_PREV"
+  if [[ ! "$target_commit" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "no commit to restore the checkout to" >&2
+    return 1
+  fi
+  git_repo checkout --quiet --detach "$target_commit" || {
+    echo "could not restore the checkout to ${target_commit:0:12}" >&2
+    return 1
+  }
+
+  # shellcheck disable=SC2086
+  dc up -d --no-deps $FIRST_SVCS || return 1
+  wait_until "${API_SVC} after rollback" api_healthy || return 1
+  # shellcheck disable=SC2086
+  dc up -d --no-deps $REST_SVCS || return 1
+  if (( ADMIN_UPDATED )); then dc up -d --no-deps admin || return 1; fi
+  if [[ "$STACK" == "prod" ]]; then
+    wait_until "listing-relayer after rollback" container_ready listing-relayer || return 1
+    wait_until "frontend after rollback" frontend_serving frontend || return 1
+    # force-nginx: the failed commit may have left a container that mounts its
+    # single-file config even though no hash was recorded for it.
+    apply_config "$target_commit" force-nginx || return 1
+  else
+    wait_until "sandbox frontend after rollback" frontend_serving sandbox-frontend || return 1
+    nginx_dc up -d --no-deps nginx || return 1
+  fi
+  wait_until "published ${HOST}/health after rollback" published_healthy || return 1
+  return 0
+}
+
+# The checkout is shared by both stacks and production mounts single files from
+# it: after a sandbox run it goes back to the commit of the production
+# known-good release (best effort; a sandbox result never depends on it).
+park_checkout_on_prod() {
+  local tag commit
+  tag="$(state_read prod.last_good)"
+  [[ "$tag" =~ ^[0-9a-f]{7,40}$ ]] || return 0
+  commit="$(git_repo rev-parse --verify --quiet "${tag}^{commit}")" || return 0
+  [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || return 0
+  if [[ "$(git_repo rev-parse HEAD)" != "$commit" ]]; then
+    git_repo checkout --quiet --detach "$commit" \
+      || echo "WARNING: could not return the checkout to the production release ${commit:0:12}" >&2
+  fi
+  return 0
+}
+
+on_exit() {
+  local rc="$1"
+  trap - EXIT
+  set +e
+  if [[ "$rc" -ne 0 && "$MODE" == "rollback" ]]; then
+    loud "ROLLBACK OF PRODUCTION FAILED" \
+      "The stack may be in a mixed state. Manual intervention is required now." \
+      "Recorded tags: last_good=$(tag_state last_good) previous_good=$(tag_state previous_good)"
+    exit "$rc"
+  fi
+  if [[ "$rc" -eq 0 || "$MODE" != "deploy" ]]; then exit "$rc"; fi
+  if (( DEPLOY_DONE )); then
+    # The release passed every check and is recorded as known-good; only the
+    # housekeeping after it failed. Do not move the checkout or the images.
+    loud "DEPLOY OF ${IMAGE_TAG:-unknown} TO ${STACK} SUCCEEDED, BUT A STEP AFTER IT FAILED" \
+      "The release is serving and recorded as known-good; nothing was rolled back." \
+      "Check the housekeeping output above (image pruning)."
+    if [[ "$STACK" == "sandbox" ]]; then park_checkout_on_prod; fi
+    exit "$rc"
+  fi
+  local failed_tag="${IMAGE_TAG:-unknown}" admin_note=""
+  if (( ADMIN_UPDATED )); then admin_note=" (admin console included)"; fi
+  if (( IMAGES_CHANGED )); then
+    if restore_known_good; then
+      loud "DEPLOY OF ${failed_tag} TO ${STACK} FAILED" \
+        "Rolled back to the known-good tag ${LAST_GOOD}; ${STACK} is serving it." \
+        "Verified: checkout, images${admin_note}, edge config and the published path." \
+        "The records last_good and previous_good are not changed (last_good stays ${LAST_GOOD})." \
+        "Database: not restored. ${BACKUP_FILE:+Pre-deploy dump: ${BACKUP_FILE}}"
+    else
+      loud "DEPLOY OF ${failed_tag} TO ${STACK} FAILED AND THE ROLLBACK DID NOT COMPLETE" \
+        "Manual intervention is required now." \
+        "Known-good tag on record: ${LAST_GOOD:-none}. ${BACKUP_FILE:+Pre-deploy dump: ${BACKUP_FILE}}"
+    fi
+  else
+    restore_checkout "$CHECKOUT_PREV"
+    loud "DEPLOY OF ${failed_tag} TO ${STACK} FAILED BEFORE ANY IMAGE WAS CHANGED" \
+      "Running containers were not replaced. ${BACKUP_FILE:+Pre-deploy dump: ${BACKUP_FILE}}"
+  fi
+  if [[ "$STACK" == "sandbox" ]]; then park_checkout_on_prod; fi
+  exit "$rc"
+}
+
+# Keep the newest tags of each app image plus the protected ones.
+prune_image_tags() { # <protected tags...>
+  local repo tag n keep
+  for repo in api frontend frontend-sandbox admin; do
+    n=0
+    while read -r tag; do
+      [[ "$tag" =~ ^[0-9a-f]{7,40}$ ]] || continue
+      n=$((n + 1))
+      keep=0
+      for p in "$@"; do [[ "$p" == "$tag" ]] && keep=1; done
+      if (( n > KEEP_IMAGE_TAGS && keep == 0 )); then
+        docker rmi "${REGISTRY}/${IMAGE_PREFIX}/${repo}:${tag}" >/dev/null 2>&1 || true
+      fi
+    done < <(docker images "${REGISTRY}/${IMAGE_PREFIX}/${repo}" --format '{{.Tag}}' 2>/dev/null)
+  done
+}
+
+# Tag of the api container that is running right now (empty if none).
+running_tag() {
+  local cid img tag
+  cid="$(dc ps -q "$API_SVC" 2>/dev/null | head -1)"
+  [[ -n "$cid" ]] || return 0
+  img="$(docker inspect --format '{{.Config.Image}}' "$cid" 2>/dev/null)" || return 0
+  tag="${img##*:}"
+  if [[ "$tag" =~ ^[0-9a-f]{7,40}$ ]]; then printf '%s' "$tag"; fi
+}
+
+# ── Deploy ───────────────────────────────────────────────────────────────────
+do_deploy() { # <stack> <tag>
+  local stack="$1" tag="$2" admin_running=0 admin_pull_ok=0
+  select_stack "$stack"
+  MODE=deploy
+  export IMAGE_TAG="$tag"
+  echo "deploy ${STACK} -> ${IMAGE_TAG}"
+
+  LAST_GOOD="$(tag_state last_good)"
+  if [[ -z "$LAST_GOOD" ]]; then
+    # First run under this wrapper: adopt the release that is serving now, if
+    # it is healthy, so that a failing first deploy has something to return to.
+    local adopt
+    adopt="$(running_tag)"
+    if [[ -n "$adopt" ]]; then
+      IMAGE_TAG="$adopt" api_healthy && {
+        state_write "$STACK.last_good" "$adopt"
+        LAST_GOOD="$adopt"
+        echo "adopted running release ${adopt} as the known-good tag"
+      }
+    fi
+  fi
+  export IMAGE_TAG="$tag"
+
+  # 1. preflight — nothing running is touched
+  sync_checkout "$tag"
+  dc config -q
+  if [[ "$STACK" == "prod" ]]; then
+    if cfg_changed "$COMMIT" nginx "docker/nginx.prod.conf docker/snippets"; then
+      validate_nginx || die "the nginx template of ${tag} does not validate: nothing was changed"
+    fi
+    if [[ -n "$(dc ps -q admin 2>/dev/null | head -1)" ]]; then admin_running=1; fi
+  fi
+
+  # 2. pull
+  # shellcheck disable=SC2086
+  dc pull $FIRST_SVCS $REST_SVCS
+  if (( admin_running )); then
+    if dc pull admin; then admin_pull_ok=1; else echo "WARNING: no admin image for ${tag}: the admin console is NOT updated" >&2; fi
+  fi
+
+  # 3. gate  4. backup  5. migrate
+  migration_gate
+  backup_db
+  dc run --rm --no-deps -T "$API_SVC" npx prisma migrate deploy
+
+  # 6. start — from here on the images change
+  IMAGES_CHANGED=1
+  dc up -d --no-deps $FIRST_SVCS
+  # 7. health (inside the compose network)
+  wait_until "${API_SVC} health" api_healthy
+
+  # shellcheck disable=SC2086
+  dc up -d --no-deps $REST_SVCS
+  if (( admin_pull_ok )); then ADMIN_UPDATED=1; dc up -d --no-deps admin; fi
+  if [[ "$STACK" == "prod" ]]; then
+    wait_until "listing-relayer" container_ready listing-relayer
+    wait_until "frontend" frontend_serving frontend
+    apply_config "$COMMIT"
+  else
+    wait_until "sandbox frontend" frontend_serving sandbox-frontend
+    nginx_dc up -d --no-deps nginx
+  fi
+  wait_until "published ${HOST}/health" published_healthy
+
+  # 9. success
+  local prev
+  prev="$(tag_state last_good)"
+  if [[ -n "$prev" && "$prev" != "$tag" ]]; then state_write "$STACK.previous_good" "$prev"; fi
+  state_write "$STACK.last_good" "$tag"
+  DEPLOY_DONE=1
+  IMAGES_CHANGED=0
+  docker image prune -f --filter "until=24h" >/dev/null 2>&1 || true
+  prune_image_tags "$tag" "$prev" "$(tag_state previous_good)"
+  echo "deploy complete: ${STACK} ${IMAGE_TAG} (previous known-good: ${prev:-none})"
+  if [[ "$STACK" == "sandbox" ]]; then park_checkout_on_prod; fi
+}
+
+do_rollback() {
+  local target current admin_running=0
+  select_stack prod
+  MODE=rollback
+  target="$(tag_state previous_good)"
+  current="$(tag_state last_good)"
+  [[ -n "$target" ]] || die "no previous known-good tag is recorded: nothing to roll back to"
+  export IMAGE_TAG="$target"
+  echo "rollback prod: ${current:-unknown} -> ${target}"
+  loud "ROLLBACK OF PRODUCTION TO ${target}" \
+    "The database schema is not reverted: releases must stay backward compatible." \
+    "Latest dumps are in ${BACKUP_DIR}."
+
+  # The commit of the target is already known; fetch only to be sure it exists.
+  sync_checkout "$target"
+  dc config -q
+  if [[ -n "$(dc ps -q admin 2>/dev/null | head -1)" ]]; then admin_running=1; fi
+  # shellcheck disable=SC2086
+  dc up -d --no-deps $FIRST_SVCS
+  wait_until "api health" api_healthy
+  # shellcheck disable=SC2086
+  dc up -d --no-deps $REST_SVCS
+  if (( admin_running )); then dc up -d --no-deps admin || echo "WARNING: admin was not rolled back" >&2; fi
+  wait_until "listing-relayer" container_ready listing-relayer
+  wait_until "frontend" frontend_serving frontend
+  apply_config "$COMMIT"
+  wait_until "published ${HOST}/health" published_healthy
+
+  state_write "prod.last_good" "$target"
+  # The release that was just left is not recorded as a rollback target.
+  rm -f "$STATE_DIR/prod.previous_good"
+  echo "rollback complete: prod ${IMAGE_TAG}"
+}
+
+# ── Entry ────────────────────────────────────────────────────────────────────
 cd "$APP_DIR"
 cmd="${1:-}"
 case "$cmd" in
+  sandbox|prod|rollback|status) ;;
+  *) die "usage: lunex-deploy {sandbox <tag>|prod <tag>|rollback|status}" ;;
+esac
+
+BACKUP_DIR="$STATE_DIR/backups"
+install -d -m 0700 "$STATE_DIR" "$BACKUP_DIR"
+
+if [[ "$cmd" == "status" ]]; then
+  [[ $# -eq 1 ]] || die "usage: lunex-deploy status"
+  for s in prod sandbox; do
+    STACK="$s"
+    echo "${s}: last_good=$(tag_state last_good) previous_good=$(tag_state previous_good)"
+  done
+  exit 0
+fi
+
+command -v jq >/dev/null 2>&1 || die "jq is required on the host"
+
+# One deploy or rollback at a time.
+exec 9>"$STATE_DIR/lock"
+flock -n 9 || die "another deploy or rollback is running"
+
+init_repo
+trap 'on_exit $?' EXIT
+
+case "$cmd" in
   sandbox)
     [[ $# -eq 2 ]] || die "usage: lunex-deploy sandbox <tag>"
-    valid_tag "$2"; export IMAGE_TAG="$2"
-    echo "📦 sandbox → ${IMAGE_TAG}"
-    docker compose "${SANDBOX[@]}" pull sandbox-api sandbox-frontend
-    docker compose "${SANDBOX[@]}" run --rm sandbox-api npx prisma migrate deploy
-    docker compose "${SANDBOX[@]}" up -d --no-deps sandbox-api
-    sleep 10
-    wait_healthy 4010 "sandbox API"
-    docker compose "${SANDBOX[@]}" up -d --no-deps sandbox-frontend nginx
-    docker system prune -f --filter "until=24h"
-    echo "✅ sandbox deploy complete — ${IMAGE_TAG}"
+    valid_tag "$2"
+    do_deploy sandbox "$2"
     ;;
   prod)
     [[ $# -eq 2 ]] || die "usage: lunex-deploy prod <tag>"
-    valid_tag "$2"; export IMAGE_TAG="$2"
-    echo "📦 prod → ${IMAGE_TAG}"
-    docker compose "${PROD[@]}" pull api frontend admin
-    docker compose "${PROD[@]}" run --rm api npx prisma migrate deploy
-    docker compose "${PROD[@]}" up -d --no-deps api
-    if ! wait_healthy 4000 "API"; then
-      PREV_TAG=$(docker images "${REGISTRY}/${IMAGE_PREFIX}/api" --format '{{.Tag}}' \
-        | grep -E '^[0-9a-f]{7,40}$' | grep -vx "${IMAGE_TAG}" | head -1 || true)
-      if [[ -n "${PREV_TAG}" ]]; then
-        echo "⏪ rolling API back to ${PREV_TAG}"
-        IMAGE_TAG="${PREV_TAG}" docker compose "${PROD[@]}" up -d --no-deps api
-      fi
-      exit 1
-    fi
-    docker compose "${PROD[@]}" up -d --no-deps frontend admin
-    # nginx.prod.conf is an envsubst template (templates/default.conf.template):
-    # re-render conf.d/default.conf so template edits apply, then test+reload.
-    docker compose "${PROD[@]}" exec -T nginx /docker-entrypoint.d/20-envsubst-on-templates.sh
-    docker compose "${PROD[@]}" exec -T nginx nginx -t
-    docker compose "${PROD[@]}" exec -T nginx nginx -s reload
-    docker system prune -f --filter "until=24h"
-    echo "✅ prod deploy complete — ${IMAGE_TAG}"
+    valid_tag "$2"
+    do_deploy prod "$2"
     ;;
   rollback)
     [[ $# -eq 1 ]] || die "usage: lunex-deploy rollback"
-    CUR_TAG=$(docker inspect --format '{{.Config.Image}}' "$(docker compose "${PROD[@]}" ps -q api)" 2>/dev/null | sed 's/.*://' || true)
-    PREV_TAG=$(docker images "${REGISTRY}/${IMAGE_PREFIX}/api" --format '{{.Tag}}' \
-      | grep -E '^[0-9a-f]{7,40}$' | grep -vx "${CUR_TAG:-none}" | head -1 || true)
-    [[ -n "${PREV_TAG}" ]] || die "no previous immutable tag found"
-    export IMAGE_TAG="${PREV_TAG}"
-    echo "⏪ rollback prod → ${IMAGE_TAG}"
-    docker compose "${PROD[@]}" up -d --no-deps api frontend admin
-    wait_healthy 4000 "API"
-    echo "✅ rollback complete — ${IMAGE_TAG}"
-    ;;
-  *)
-    die "usage: lunex-deploy {sandbox <tag>|prod <tag>|rollback}"
+    do_rollback
     ;;
 esac

@@ -18,8 +18,20 @@ ARG REACT_APP_TOKEN_LBTC=""
 ARG REACT_APP_TOKEN_LETH=""
 ARG REACT_APP_TOKEN_GMC=""
 ARG REACT_APP_TOKEN_LUP=""
-ARG REACT_APP_ENABLE_STAKING=true
-ARG REACT_APP_ENABLE_REWARDS=true
+# Mode flags (feature-flag contract): every one is a build arg with NO default.
+# A strict build requires each to be exactly "true" or "false"; a non-strict
+# build treats an empty value as unset (the application then keeps the mode on).
+ARG REACT_APP_ENABLE_STAKING=""
+ARG REACT_APP_ENABLE_SPOT=""
+ARG REACT_APP_ENABLE_LISTING=""
+ARG REACT_APP_ENABLE_MARGIN=""
+ARG REACT_APP_ENABLE_ASYMMETRIC=""
+ARG REACT_APP_ENABLE_GOVERNANCE=""
+ARG REACT_APP_ENABLE_REWARDS=""
+ARG REACT_APP_ENABLE_AFFILIATES=""
+ARG REACT_APP_ENABLE_COPYTRADE=""
+ARG REACT_APP_ENABLE_AGENTS=""
+ARG REACT_APP_ENABLE_FAUCET=""
 ARG REACT_APP_DEV_MODE=false
 ARG REACT_APP_API_URL=""
 ARG REACT_APP_SPOT_WS_URL=""
@@ -58,7 +70,16 @@ ENV REACT_APP_NETWORK=$REACT_APP_NETWORK \
     REACT_APP_TOKEN_GMC=$REACT_APP_TOKEN_GMC \
     REACT_APP_TOKEN_LUP=$REACT_APP_TOKEN_LUP \
     REACT_APP_ENABLE_STAKING=$REACT_APP_ENABLE_STAKING \
+    REACT_APP_ENABLE_SPOT=$REACT_APP_ENABLE_SPOT \
+    REACT_APP_ENABLE_LISTING=$REACT_APP_ENABLE_LISTING \
+    REACT_APP_ENABLE_MARGIN=$REACT_APP_ENABLE_MARGIN \
+    REACT_APP_ENABLE_ASYMMETRIC=$REACT_APP_ENABLE_ASYMMETRIC \
+    REACT_APP_ENABLE_GOVERNANCE=$REACT_APP_ENABLE_GOVERNANCE \
     REACT_APP_ENABLE_REWARDS=$REACT_APP_ENABLE_REWARDS \
+    REACT_APP_ENABLE_AFFILIATES=$REACT_APP_ENABLE_AFFILIATES \
+    REACT_APP_ENABLE_COPYTRADE=$REACT_APP_ENABLE_COPYTRADE \
+    REACT_APP_ENABLE_AGENTS=$REACT_APP_ENABLE_AGENTS \
+    REACT_APP_ENABLE_FAUCET=$REACT_APP_ENABLE_FAUCET \
     REACT_APP_DEV_MODE=$REACT_APP_DEV_MODE \
     REACT_APP_API_URL=$REACT_APP_API_URL \
     REACT_APP_SPOT_WS_URL=$REACT_APP_SPOT_WS_URL \
@@ -83,9 +104,47 @@ ENV REACT_APP_NETWORK=$REACT_APP_NETWORK \
 
 COPY package*.json package-lock.json ./
 RUN npm ci --production=false
+
+# Build-time contract with the deployment: a strict build (the default, used for
+# every image that is deployed) fails here, before compiling, when a value the
+# bundle depends on is missing or malformed. Everything below is baked into the
+# JavaScript, so a wrong value cannot be corrected after the image is built.
+# Keep the mode list in sync with the feature-flag contract
+# (docker/tests/infra.test.mjs derives it from this file).
+RUN set -eu; \
+    if [ "$LUNEX_FRONTEND_STRICT_BUILD" != "true" ]; then exit 0; fi; \
+    fail() { echo "frontend build check: $*" >&2; exit 1; }; \
+    val() { eval "printf '%s' \"\${$1-}\""; }; \
+    need() { [ -n "$(val "$1")" ] || fail "$1 is required"; }; \
+    flag() { case "$(val "$1")" in true|false) ;; *) fail "$1 must be exactly true or false";; esac; }; \
+    addr() { need "$1"; printf '%s' "$(val "$1")" | grep -Eq '^[1-9A-HJ-NP-Za-km-z]{45,50}$' || fail "$1 is not a valid address"; }; \
+    genesis() { printf '%s' "$(val "$1")" | grep -Eq '^0x[0-9a-fA-F]{64}$' || fail "$1 must be 0x followed by 64 hex digits"; }; \
+    case "$REACT_APP_NETWORK" in mainnet|testnet) ;; *) fail "REACT_APP_NETWORK must be mainnet or testnet";; esac; \
+    need REACT_APP_SPOT_API_URL; \
+    case "$REACT_APP_SPOT_API_URL" in https://*) ;; *) fail "REACT_APP_SPOT_API_URL must be an https URL";; esac; \
+    host="${REACT_APP_SPOT_API_URL#https://}"; host="${host%%/*}"; host="${host%%:*}"; \
+    case "$host" in ""|localhost|*.localhost|0.0.0.0|127.*|10.*|192.168.*|169.254.*|172.1[6-9].*|172.2[0-9].*|172.3[0-1].*) fail "REACT_APP_SPOT_API_URL must not point to a local or private host";; esac; \
+    genesis REACT_APP_GENESIS_HASH; genesis REACT_APP_LUNES_GENESIS_HASH; \
+    [ "$REACT_APP_GENESIS_HASH" = "$REACT_APP_LUNES_GENESIS_HASH" ] || fail "REACT_APP_GENESIS_HASH and REACT_APP_LUNES_GENESIS_HASH differ"; \
+    need REACT_APP_SIGNING_DOMAIN; \
+    printf '%s' "$REACT_APP_SIGNING_DOMAIN" | grep -Eq '^[a-z0-9.-]+$' || fail "REACT_APP_SIGNING_DOMAIN must be a bare host name"; \
+    for m in STAKING SPOT LISTING MARGIN ASYMMETRIC GOVERNANCE REWARDS AFFILIATES COPYTRADE AGENTS FAUCET; do flag "REACT_APP_ENABLE_$m"; done; \
+    addr REACT_APP_FACTORY_CONTRACT; addr REACT_APP_ROUTER_CONTRACT; addr REACT_APP_WNATIVE_CONTRACT; \
+    if [ "$REACT_APP_ENABLE_SPOT" = "true" ]; then addr REACT_APP_SPOT_SETTLEMENT_CONTRACT; fi; \
+    if [ "$REACT_APP_ENABLE_STAKING" = "true" ]; then addr REACT_APP_STAKING_CONTRACT; fi; \
+    if [ "$REACT_APP_ENABLE_REWARDS" = "true" ]; then addr REACT_APP_REWARDS_CONTRACT; fi; \
+    if [ "$REACT_APP_ENABLE_LISTING" = "true" ]; then addr REACT_APP_LISTING_MANAGER_CONTRACT; fi; \
+    if [ "$REACT_APP_ENABLE_COPYTRADE" = "true" ]; then addr REACT_APP_COPY_VAULT_CONTRACT; fi; \
+    if [ "$REACT_APP_ENABLE_FAUCET" = "true" ]; then need REACT_APP_FAUCET_URL; fi; \
+    echo "frontend build check: passed"
+
 COPY . .
 ENV CI=false
-RUN if [ "$LUNEX_FRONTEND_STRICT_BUILD" = "true" ]; then npm run build:prod; else npm run build; fi
+# An empty mode flag is "unset" (the mode stays on), so it is not exported.
+RUN for m in STAKING SPOT LISTING MARGIN ASYMMETRIC GOVERNANCE REWARDS AFFILIATES COPYTRADE AGENTS FAUCET; do \
+      eval "v=\${REACT_APP_ENABLE_$m-}"; [ -n "$v" ] || unset "REACT_APP_ENABLE_$m"; \
+    done; \
+    if [ "$LUNEX_FRONTEND_STRICT_BUILD" = "true" ]; then npm run build:prod; else npm run build; fi
 
 # ── Stage 2: Serve with nginx ──
 FROM nginx:1.25-alpine AS runner

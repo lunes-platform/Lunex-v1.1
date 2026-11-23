@@ -5,6 +5,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppProvider } from '../../context/useContext'
 import Home from './index'
+import { resetDecimalsCache } from './modals/chooseToken/tokenDecimals'
 
 // Swap quote state on the redesigned Swap screen (pages/home + hooks/useSwap).
 // Real AppProvider (token selection / amount), real useSwap, real token picker
@@ -54,11 +55,34 @@ const mocks = vi.hoisted(() => {
     tokens: [native, usd, btc],
     all: [native, usd, btc, wrapped],
     sdk: {} as any,
+    cs: {} as any,
     txRuns: [] as any[]
   }
 })
 
+/** A successful chain quote as contractService.quoteSwap returns it. */
+const okQuote = (amountOut = '2000000', over: Record<string, unknown> = {}) => ({
+  ok: true,
+  amountIn: '100000000',
+  amountOut,
+  priceImpactPct: 0.5,
+  routerImpactBps: 100,
+  maxImpactBps: 500,
+  pairAddress: 'pair',
+  reserveIn: '1000000000',
+  reserveOut: '2000000000',
+  ...over
+})
+
 vi.mock('../../context/SDKContext', () => ({ useSDK: () => mocks.sdk }))
+// The chain boundary of the quote (fail-closed reads) — see
+// services/contractService.quote.test.ts for its own behaviour.
+vi.mock('../../services/contractService', () => ({
+  contractService: new Proxy(
+    {},
+    { get: (_t, k) => mocks.cs[k as string] }
+  )
+}))
 vi.mock('../../context/TxContext', () => ({
   useTx: () => ({
     run: async (cfg: any) => {
@@ -95,17 +119,12 @@ beforeEach(() => {
     /* storage unavailable */
   }
   mocks.txRuns = []
+  resetDecimalsCache()
   Object.assign(mocks.sdk, {
     isConnected: true,
     isLoading: false,
     walletAddress: 'bob',
     error: null,
-    getQuote: vi.fn().mockResolvedValue({
-      amountOut: '2000000',
-      executionPrice: '2',
-      priceImpact: '0.5',
-      minimumReceived: '1990000'
-    }),
     parseAmount: (amount: string, decimals: number) =>
       String(Math.round(Number(amount) * 10 ** decimals)),
     formatAmount: format,
@@ -121,6 +140,21 @@ beforeEach(() => {
         Promise.resolve(address === 'wrapped' ? '500000000' : '10000000')
       ),
     executeSwap: vi.fn().mockResolvedValue(true)
+  })
+  Object.assign(mocks.cs, {
+    quoteSwap: vi.fn().mockResolvedValue(okQuote()),
+    getAllowance: vi.fn().mockResolvedValue('0'),
+    // configured decimals of the mocked registry (usd 6, others 8)
+    getTokenDecimals: vi
+      .fn()
+      .mockImplementation((address: string) =>
+        Promise.resolve(address === 'usd' ? 6 : 8)
+      ),
+    estimateSwapFee: vi.fn().mockResolvedValue({
+      status: 'unavailable',
+      reason: 'ESTIMATE_FAILED',
+      message: 'Could not estimate the network fee.'
+    })
   })
   container = document.createElement('div')
   document.body.appendChild(container)
@@ -230,7 +264,11 @@ describe('Swap quote state', () => {
     await input('1')
     await debounce()
     expect(output()).toBe('2')
-    mocks.sdk.getQuote.mockResolvedValue(null)
+    mocks.cs.quoteSwap.mockResolvedValue({
+      ok: false,
+      reason: 'NO_LIQUIDITY',
+      message: 'This pool has no liquidity yet.'
+    })
     await choose('LBTC', 'LUSDT')
     expect(swapEnabled()).toBe(false)
     expect(output()).toBe('0')
@@ -241,7 +279,7 @@ describe('Swap quote state', () => {
 
   it('ignores an earlier quote that resolves after the current quote', async () => {
     let resolveOld!: (value: any) => void
-    mocks.sdk.getQuote.mockImplementationOnce(
+    mocks.cs.quoteSwap.mockImplementationOnce(
       () =>
         new Promise(resolve => {
           resolveOld = resolve
@@ -254,14 +292,7 @@ describe('Swap quote state', () => {
     await input('2')
     await debounce()
     expect(output()).toBe('2')
-    await act(async () =>
-      resolveOld({
-        amountOut: '99000000',
-        executionPrice: '99',
-        priceImpact: '1',
-        minimumReceived: '98000000'
-      })
-    )
+    await act(async () => resolveOld(okQuote('99000000')))
     expect(output()).toBe('2')
   })
 
@@ -296,5 +327,263 @@ describe('Swap quote state', () => {
     expect(mocks.sdk.executeSwap).toHaveBeenCalledWith(
       expect.objectContaining({ amountIn: '100000000', amountOutMin: '1960000' })
     )
+  })
+
+  it('blocks a typed native amount that leaves no LUNES for the network fee', async () => {
+    // 100 LUNES balance, default reserve 1.01 LUNES → 98.99 spendable
+    await mount()
+    await choose('LUSDT')
+    await input('99.5')
+    await debounce()
+    expect(swapEnabled()).toBe(false)
+    expect(
+      buttons().some(b => b.textContent === 'Insufficient LUNES balance')
+    ).toBe(true)
+    expect(container.textContent).toContain('Max 98.99 LUNES')
+    await input('98.99')
+    await debounce()
+    expect(swapEnabled()).toBe(true)
+  })
+
+  const ctaLabel = () =>
+    buttons().find(b =>
+      [
+        'Price impact too high',
+        'Quote unavailable',
+        'Insufficient liquidity',
+        'Review swap'
+      ].some(l => b.textContent?.startsWith(l))
+    )
+
+  it('blocks a swap above the router price-impact cap read from the chain', async () => {
+    mocks.cs.quoteSwap.mockResolvedValue(
+      okQuote('2000000', { routerImpactBps: 600, maxImpactBps: 500 })
+    )
+    await mount()
+    await choose('LUSDT')
+    await input('1')
+    await debounce()
+    const cta = ctaLabel()!
+    expect(cta.textContent).toBe('Price impact too high')
+    expect(cta.disabled).toBe(true)
+    expect(container.textContent).toContain('5% router limit')
+    expect(swapEnabled()).toBe(false)
+  })
+
+  it('applies the same cap to token -> LUNES', async () => {
+    mocks.cs.quoteSwap.mockResolvedValue(
+      okQuote('2000000', { routerImpactBps: 501, maxImpactBps: 500 })
+    )
+    await mount()
+    await choose('LUSDT')
+    await press(
+      buttons().find(b => b.getAttribute('aria-label') === 'Switch tokens'),
+      'Switch tokens'
+    )
+    await input('1')
+    await debounce()
+    expect(ctaLabel()!.textContent).toBe('Price impact too high')
+    expect(swapEnabled()).toBe(false)
+  })
+
+  it('allows a swap exactly at the cap', async () => {
+    mocks.cs.quoteSwap.mockResolvedValue(
+      okQuote('2000000', { routerImpactBps: 500, maxImpactBps: 500 })
+    )
+    await mount()
+    await choose('LUSDT')
+    await input('1')
+    await debounce()
+    expect(swapEnabled()).toBe(true)
+  })
+
+  it('fails closed when the quote read fails: no output, action disabled', async () => {
+    mocks.cs.quoteSwap.mockResolvedValue({
+      ok: false,
+      reason: 'READ_FAILED',
+      message: 'Could not read the pool reserves.'
+    })
+    await mount()
+    await choose('LUSDT')
+    await input('1')
+    await debounce()
+    expect(output()).toBe('0')
+    expect(ctaLabel()!.textContent).toBe('Quote unavailable')
+    expect(ctaLabel()!.disabled).toBe(true)
+    expect(container.textContent).toContain('Could not read the pool reserves.')
+    expect(detail('Price impact')).toBeUndefined()
+  })
+
+  it('fails closed when the quote call itself throws', async () => {
+    mocks.cs.quoteSwap.mockRejectedValue(new Error('rpc down'))
+    await mount()
+    await choose('LUSDT')
+    await input('1')
+    await debounce()
+    expect(output()).toBe('0')
+    expect(swapEnabled()).toBe(false)
+  })
+
+  it('refreshes the quote periodically and drops it when a refresh fails', async () => {
+    await mount()
+    await choose('LUSDT')
+    await input('1')
+    await debounce()
+    expect(output()).toBe('2')
+    const calls = mocks.cs.quoteSwap.mock.calls.length
+    mocks.cs.quoteSwap.mockResolvedValue(okQuote('2500000'))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000)
+    })
+    expect(mocks.cs.quoteSwap.mock.calls.length).toBeGreaterThan(calls)
+    expect(output()).toBe('2.5')
+    mocks.cs.quoteSwap.mockResolvedValue({
+      ok: false,
+      reason: 'READ_FAILED',
+      message: 'Could not read the pool reserves.'
+    })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000)
+    })
+    expect(output()).toBe('0')
+    expect(swapEnabled()).toBe(false)
+  })
+
+  it('re-quotes on confirm and aborts when the minimum received no longer holds', async () => {
+    await mount()
+    await choose('LUSDT')
+    await input('1')
+    await debounce()
+    await click('Review swap')
+    mocks.cs.quoteSwap.mockResolvedValue(okQuote('1900000'))
+    await click('Confirm swap')
+    expect(mocks.txRuns).toHaveLength(0)
+    expect(mocks.sdk.executeSwap).not.toHaveBeenCalled()
+    expect(document.body.textContent).toMatch(/price moved/i)
+    // the screen now shows the fresh quote
+    expect(output()).toBe('1.9')
+  })
+
+  it('re-quotes on confirm and signs with the fresh (tighter) minimum when the price improved', async () => {
+    await mount()
+    await choose('LUSDT')
+    await input('1')
+    await debounce()
+    await click('Review swap')
+    mocks.cs.quoteSwap.mockResolvedValue(okQuote('2100000'))
+    await click('Confirm swap')
+    expect(mocks.txRuns).toHaveLength(1)
+    // 2.1 LUSDT out at 0.5% slippage
+    expect(mocks.sdk.executeSwap).toHaveBeenCalledWith(
+      expect.objectContaining({ amountOutMin: '2089500' })
+    )
+  })
+
+  it('does not sign when the confirm re-quote cannot be obtained', async () => {
+    await mount()
+    await choose('LUSDT')
+    await input('1')
+    await debounce()
+    await click('Review swap')
+    mocks.cs.quoteSwap.mockResolvedValue({
+      ok: false,
+      reason: 'READ_FAILED',
+      message: 'Could not read the pool reserves.'
+    })
+    await click('Confirm swap')
+    expect(mocks.txRuns).toHaveLength(0)
+    expect(mocks.sdk.executeSwap).not.toHaveBeenCalled()
+  })
+
+  it('does not sign when the confirm re-quote exceeds the router cap', async () => {
+    await mount()
+    await choose('LUSDT')
+    await input('1')
+    await debounce()
+    await click('Review swap')
+    mocks.cs.quoteSwap.mockResolvedValue(
+      okQuote('2000000', { routerImpactBps: 800, maxImpactBps: 500 })
+    )
+    await click('Confirm swap')
+    expect(mocks.txRuns).toHaveLength(0)
+  })
+
+  it('refuses a token whose configured decimals differ from the contract', async () => {
+    mocks.cs.getTokenDecimals.mockImplementation((address: string) =>
+      Promise.resolve(address === 'usd' ? 18 : 8)
+    )
+    await mount()
+    await choose('LUSDT')
+    await input('1')
+    await debounce()
+    expect(output()).toBe('0')
+    expect(swapEnabled()).toBe(false)
+    expect(mocks.cs.quoteSwap).not.toHaveBeenCalled()
+    expect(container.textContent).toMatch(/LUSDT is configured with 6 decimals/)
+  })
+
+  it('refuses a token whose decimals cannot be read', async () => {
+    mocks.cs.getTokenDecimals.mockRejectedValue(new Error('rpc'))
+    await mount()
+    await choose('LUSDT')
+    await input('1')
+    await debounce()
+    expect(swapEnabled()).toBe(false)
+    expect(mocks.cs.quoteSwap).not.toHaveBeenCalled()
+  })
+
+  it('shows the estimated network fee in the review before signing', async () => {
+    mocks.cs.estimateSwapFee.mockResolvedValue({
+      status: 'ok',
+      estimate: {
+        partialFee: 12345678n,
+        requiredFree: 22345678n,
+        freeBalance: 10000000000n,
+        existentialDeposit: 1000000n,
+        sufficient: true
+      }
+    })
+    await mount()
+    await choose('LUSDT')
+    await input('1')
+    await debounce()
+    await click('Review swap')
+    expect(document.body.textContent).toContain('Network fee')
+    expect(document.body.textContent).toContain('0.12345678 LUNES')
+    const confirmBtn = buttons().find(b => b.textContent === 'Confirm swap')!
+    expect(confirmBtn.disabled).toBe(false)
+  })
+
+  it('blocks the swap with a specific message when free LUNES cannot cover fee + existential deposit', async () => {
+    mocks.cs.estimateSwapFee.mockResolvedValue({
+      status: 'ok',
+      estimate: {
+        partialFee: 12345678n,
+        requiredFree: 500000000n,
+        freeBalance: 100000000n,
+        existentialDeposit: 1000000n,
+        sufficient: false
+      }
+    })
+    await mount()
+    await choose('LUSDT')
+    await input('1')
+    await debounce()
+    await click('Review swap')
+    const confirmBtn = buttons().find(b => b.textContent === 'Confirm swap')!
+    expect(confirmBtn.disabled).toBe(true)
+    expect(document.body.textContent).toContain(
+      'Not enough LUNES to pay the network fee: needs 5 LUNES free, has 1.'
+    )
+  })
+
+  it('says so when the fee cannot be estimated yet instead of showing a number', async () => {
+    await mount()
+    await choose('LUSDT')
+    await input('1')
+    await debounce()
+    await click('Review swap')
+    expect(document.body.textContent).toContain('Network fee')
+    expect(document.body.textContent).toContain('—')
   })
 })

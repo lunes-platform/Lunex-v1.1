@@ -14,8 +14,9 @@
  */
 
 import prisma from '../db';
-import { ListingTier, ListingStatus, LockStatus } from '@prisma/client';
+import { ListingTier, ListingStatus, LockStatus, Prisma } from '@prisma/client';
 import { log } from '../utils/logger';
+import { accountAddressFilter, isSameAccount } from '../utils/validation';
 import { registerToken } from './tokenRegistryService';
 import {
   verifyListingActivationProof,
@@ -125,8 +126,9 @@ export async function createListing(input: CreateListingInput) {
     );
   }
 
-  const existing = await prisma.tokenListing.findUnique({
-    where: { tokenAddress: input.tokenAddress },
+  // One token is one listing, whatever SS58 prefix older rows were stored in.
+  const existing = await prisma.tokenListing.findFirst({
+    where: { tokenAddress: accountAddressFilter(input.tokenAddress) },
   });
   if (existing) {
     throw new Error(`Token ${input.tokenAddress} is already listed`);
@@ -178,12 +180,51 @@ function isMissingProofValue(value: unknown) {
   return value === undefined || value === null || String(value).trim() === '';
 }
 
-function parsePositiveDecimal(value: string, field: string) {
-  const numeric = Number(value);
-  if (!Number.isFinite(numeric) || numeric <= 0) {
-    throw new Error(`${field} must be a positive decimal string`);
+const U128_MAX = (BigInt(1) << BigInt(128)) - BigInt(1);
+
+/** LP amounts are raw on-chain u128 base units: integer, 1..2^128-1. */
+function parseRawU128(value: string, field: string) {
+  const text = String(value).trim();
+  const amount = /^\d{1,39}$/.test(text) ? BigInt(text) : BigInt(0);
+  if (amount <= BigInt(0) || amount > U128_MAX) {
+    throw new Error(`${field} must be a positive integer u128 string`);
   }
-  return numeric;
+  return amount.toString();
+}
+
+function isRecordNotFound(err: unknown) {
+  return (
+    err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2025'
+  );
+}
+
+/** Off-chain mirror of the token registry; idempotent, so safe to retry. */
+async function registerListedToken(listing: {
+  id: string;
+  tokenAddress: string;
+  tokenSymbol: string;
+  tokenName: string;
+  tokenDecimals: number;
+  logoURI: string | null;
+  tier: ListingTier;
+}) {
+  try {
+    await registerToken({
+      address: listing.tokenAddress,
+      symbol: listing.tokenSymbol,
+      name: listing.tokenName,
+      decimals: listing.tokenDecimals,
+      logoURI: listing.logoURI ?? undefined,
+      isVerified: listing.tier !== ListingTier.BASIC,
+      source: 'LISTING',
+      listingId: listing.id,
+    });
+  } catch (regErr) {
+    log.warn(
+      { listingId: listing.id, err: regErr },
+      '[Listing] TokenRegistry auto-register failed',
+    );
+  }
 }
 
 function validateActivationProof(
@@ -222,7 +263,7 @@ function validateActivationProof(
   ) {
     throw new Error('onChainLockId must be a non-negative integer');
   }
-  parsePositiveDecimal(String(input.lpAmount), 'lpAmount');
+  parseRawU128(String(input.lpAmount), 'lpAmount');
 }
 
 export async function activateListing(
@@ -235,101 +276,146 @@ export async function activateListing(
     include: { liquidityLock: true },
   });
   if (!existing) throw new Error('Listing not found');
+  // Replaying the proof that activated this listing only retries the
+  // idempotent registry write (it runs outside the activation transaction).
+  if (
+    existing.status === ListingStatus.ACTIVE &&
+    existing.onChainListingId === input.onChainListingId &&
+    !!existing.txHash &&
+    existing.txHash.toLowerCase() === input.txHash.trim().toLowerCase()
+  ) {
+    await registerListedToken(existing);
+    return existing;
+  }
   if (existing.status !== ListingStatus.PENDING) {
     throw new Error(`Listing must be PENDING before activation`);
   }
 
   const cfg = TIER_CONFIG[existing.tier];
-  const unlockAt = new Date(Date.now() + cfg.lockMs);
+  const lpAmount = parseRawU128(input.lpAmount, 'lpAmount');
 
-  await verifyListingActivationProof({
+  const { liquidityLocked } = await verifyListingActivationProof({
     ownerAddress: existing.ownerAddress,
     tokenAddress: existing.tokenAddress,
     tierNumber: cfg.tierNumber,
     onChainListingId: input.onChainListingId,
     onChainLockId: input.onChainLockId,
     pairAddress: input.pairAddress,
-    lpAmount: input.lpAmount,
+    lpAmount,
     txHash: input.txHash,
   });
 
-  const listing = await prisma.tokenListing.update({
-    where: { id: listingId },
-    data: {
-      status: ListingStatus.ACTIVE,
-      onChainListingId: input.onChainListingId,
-      pairAddress: input.pairAddress || undefined,
-      lpAmount: input.lpAmount || undefined,
-      txHash: input.txHash || undefined,
-      verifiedAt: new Date(),
-    },
-    include: { liquidityLock: true },
-  });
-
-  if (listing.liquidityLock) {
-    await prisma.liquidityLock.update({
-      where: { id: listing.liquidityLock.id },
-      data: {
-        pairAddress: input.pairAddress,
-        lpTokenAddress: input.lpTokenAddress,
-        lpAmount: input.lpAmount,
-        status: LockStatus.LOCKED,
-        unlockAt,
-        onChainLockId: input.onChainLockId,
-        txHashLock: input.txHash,
-      },
-    });
-  } else {
-    await prisma.liquidityLock.create({
-      data: {
-        listingId: listing.id,
-        ownerAddress: listing.ownerAddress,
-        pairAddress: input.pairAddress,
-        lpTokenAddress: input.lpTokenAddress,
-        lpAmount: input.lpAmount,
-        lunesLocked: listing.lunesLiquidity,
-        tokenLocked: listing.tokenLiquidity,
-        tier: listing.tier,
-        status: LockStatus.LOCKED,
-        unlockAt,
-        onChainLockId: input.onChainLockId,
-        txHashLock: input.txHash,
-      },
-    });
+  // The lock expires when the contract says so (unlock_timestamp, ms), not
+  // at activation time + the local tier table.
+  const unlockMs = Number(liquidityLocked.unlockTimestamp);
+  if (!Number.isSafeInteger(unlockMs) || unlockMs <= 0) {
+    throw new Error(
+      'Finalized LiquidityLocked event has an invalid unlock timestamp',
+    );
   }
+  const unlockAt = new Date(unlockMs);
+  const lockedAtMs = Date.parse(liquidityLocked.timestamp);
+  if (
+    Number.isFinite(lockedAtMs) &&
+    Math.abs(unlockMs - lockedAtMs - cfg.lockMs) > 24 * 60 * 60 * 1000
+  ) {
+    log.warn(
+      { listingId, unlockAt, expectedLockDays: cfg.lockDays },
+      '[Listing] On-chain lock duration differs from TIER_CONFIG',
+    );
+  }
+
+  // Listing and lock commit together; the PENDING guard makes concurrent
+  // activations of the same listing lose instead of double-writing.
+  const listing = await prisma.$transaction(async (tx) => {
+    let activated;
+    try {
+      activated = await tx.tokenListing.update({
+        where: { id: listingId, status: ListingStatus.PENDING },
+        data: {
+          status: ListingStatus.ACTIVE,
+          onChainListingId: input.onChainListingId,
+          pairAddress: input.pairAddress || undefined,
+          lpAmount,
+          txHash: input.txHash || undefined,
+          verifiedAt: new Date(),
+        },
+        include: { liquidityLock: true },
+      });
+    } catch (err: unknown) {
+      if (isRecordNotFound(err)) {
+        throw new Error(`Listing must be PENDING before activation`);
+      }
+      throw err;
+    }
+
+    if (activated.liquidityLock) {
+      await tx.liquidityLock.update({
+        where: { id: activated.liquidityLock.id },
+        data: {
+          pairAddress: input.pairAddress,
+          lpTokenAddress: input.lpTokenAddress,
+          lpAmount,
+          status: LockStatus.LOCKED,
+          unlockAt,
+          onChainLockId: input.onChainLockId,
+          txHashLock: input.txHash,
+        },
+      });
+    } else {
+      await tx.liquidityLock.create({
+        data: {
+          listingId: activated.id,
+          ownerAddress: activated.ownerAddress,
+          pairAddress: input.pairAddress,
+          lpTokenAddress: input.lpTokenAddress,
+          lpAmount,
+          lunesLocked: activated.lunesLiquidity,
+          tokenLocked: activated.tokenLiquidity,
+          tier: activated.tier,
+          status: LockStatus.LOCKED,
+          unlockAt,
+          onChainLockId: input.onChainLockId,
+          txHashLock: input.txHash,
+        },
+      });
+    }
+    return activated;
+  });
 
   log.info(
     { listingId, pairAddress: input.pairAddress || 'unchanged' },
     '[Listing] Listing activated',
   );
 
-  // Auto-register token in registry
-  try {
-    await registerToken({
-      address: listing.tokenAddress,
-      symbol: listing.tokenSymbol,
-      name: listing.tokenName,
-      decimals: listing.tokenDecimals,
-      logoURI: listing.logoURI ?? undefined,
-      isVerified: listing.tier !== ListingTier.BASIC,
-      source: 'LISTING',
-      listingId: listing.id,
-    });
-  } catch (regErr) {
-    log.warn(
-      { listingId, err: regErr },
-      '[Listing] TokenRegistry auto-register failed',
-    );
-  }
+  // Auto-register token in registry (retried by replaying the activation).
+  await registerListedToken(listing);
 
   return listing;
 }
 
+/** Admin rejection of a PENDING application; never touches ACTIVE ones. */
 export async function rejectListing(listingId: string) {
-  const listing = await prisma.tokenListing.update({
+  const existing = await prisma.tokenListing.findUnique({
     where: { id: listingId },
-    data: { status: ListingStatus.REJECTED },
   });
+  if (!existing) throw new Error('Listing not found');
+  if (existing.status !== ListingStatus.PENDING) {
+    throw new Error('Listing must be PENDING before rejection');
+  }
+
+  let listing;
+  try {
+    listing = await prisma.tokenListing.update({
+      where: { id: listingId, status: ListingStatus.PENDING },
+      data: { status: ListingStatus.REJECTED },
+    });
+  } catch (err: unknown) {
+    if (isRecordNotFound(err)) {
+      throw new Error('Listing must be PENDING before rejection');
+    }
+    throw err;
+  }
   log.warn({ listingId }, '[Listing] Listing rejected by admin');
   return listing;
 }
@@ -342,8 +428,8 @@ export async function getListingById(listingId: string) {
 }
 
 export async function getListingByToken(tokenAddress: string) {
-  return prisma.tokenListing.findUnique({
-    where: { tokenAddress },
+  return prisma.tokenListing.findFirst({
+    where: { tokenAddress: accountAddressFilter(tokenAddress) },
     include: { liquidityLock: true },
   });
 }
@@ -369,7 +455,7 @@ export async function getListings(params: {
 
 export async function getOwnerListings(ownerAddress: string) {
   return prisma.tokenListing.findMany({
-    where: { ownerAddress },
+    where: { ownerAddress: accountAddressFilter(ownerAddress) },
     include: { liquidityLock: true },
     orderBy: { createdAt: 'desc' },
   });
@@ -413,17 +499,18 @@ export async function withdrawLock(
   }
   const lock = await prisma.liquidityLock.findUnique({ where: { id: lockId } });
   if (!lock) throw new Error('Lock not found');
-  if (lock.ownerAddress !== ownerAddress) throw new Error('Not the lock owner');
+  if (!isSameAccount(lock.ownerAddress, ownerAddress))
+    throw new Error('Not the lock owner');
   if (lock.status === LockStatus.WITHDRAWN)
     throw new Error('Already withdrawn');
-  if (lock.status === LockStatus.LOCKED && lock.unlockAt > new Date()) {
-    throw new Error(`Lock expires at ${lock.unlockAt.toISOString()}`);
-  }
 
+  // The finalized LiquidityUnlocked event is authoritative: the contract
+  // already enforced its own unlock time, so the off-chain timer is not
+  // consulted. toFixed(): toString() switches to exponent notation >= 1e21.
   await verifyListingUnlockProof({
     ownerAddress,
     onChainLockId: lock.onChainLockId,
-    lpAmount: lock.lpAmount.toString(),
+    lpAmount: lock.lpAmount.toFixed(),
     txHash: txHash!,
   });
 
@@ -450,14 +537,15 @@ export async function finalizeWithdrawLockByOnChainId(
     where: { onChainLockId },
   });
   if (!lock) throw new Error('Lock not found');
-  if (lock.ownerAddress !== ownerAddress) throw new Error('Not the lock owner');
+  if (!isSameAccount(lock.ownerAddress, ownerAddress))
+    throw new Error('Not the lock owner');
   if (lock.status === LockStatus.WITHDRAWN)
     throw new Error('Already withdrawn');
 
   await verifyListingUnlockProof({
     ownerAddress,
     onChainLockId,
-    lpAmount: lock.lpAmount.toString(),
+    lpAmount: lock.lpAmount.toFixed(),
     txHash,
   });
 

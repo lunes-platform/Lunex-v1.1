@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   balanceFraction,
+  exceedsSpendable,
   maxSpendableNative,
   nativeGasReservePlanck,
   parseLunesToPlanck
@@ -75,5 +76,33 @@ describe('balanceFraction', () => {
     expect(balanceFraction('1000000000', 1n, 1n, false, 101_000_000n)).toBe(
       '1000000000'
     )
+  })
+})
+
+describe('exceedsSpendable (typed amount, not only MAX/50%)', () => {
+  it('native LUNES: an amount that eats into the fee reserve is too much', () => {
+    // 10 LUNES balance, 1.01 reserve → 8.99 spendable
+    expect(exceedsSpendable('899000000', '1000000000', true, 101_000_000n)).toBe(
+      false
+    )
+    expect(exceedsSpendable('899000001', '1000000000', true, 101_000_000n)).toBe(
+      true
+    )
+    expect(exceedsSpendable('1000000000', '1000000000', true, 101_000_000n)).toBe(
+      true
+    )
+  })
+
+  it('PSP22 tokens can use the whole balance', () => {
+    expect(exceedsSpendable('1000000000', '1000000000', false, 101_000_000n)).toBe(
+      false
+    )
+    expect(exceedsSpendable('1000000001', '1000000000', false, 101_000_000n)).toBe(
+      true
+    )
+  })
+
+  it('treats unreadable input as exceeding (fail closed)', () => {
+    expect(exceedsSpendable('abc', '1000000000', true, 1n)).toBe(true)
   })
 })

@@ -8,7 +8,7 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import styled from 'styled-components'
-import { Copy, ExternalLink } from 'lucide-react'
+import { ExternalLink } from 'lucide-react'
 import {
   Area,
   AreaChart,
@@ -46,6 +46,7 @@ import strategyService, {
   StrategyPerformancePoint
 } from '../../services/strategyService'
 import { useSDK } from '../../context/SDKContext'
+import { FEATURE_FLAGS } from '../../config/featureFlags'
 import { useReadSession } from '../../hooks/useReadSession'
 import {
   BackLink,
@@ -159,17 +160,6 @@ const Mono = styled.span`
   display: inline-flex;
   align-items: center;
   gap: 6px;
-`
-
-const CopyBtn = styled.button`
-  border: none;
-  background: none;
-  padding: 2px;
-  color: ${C.muted};
-  display: inline-flex;
-  &:hover {
-    color: ${C.text};
-  }
 `
 
 const ChartHead = styled.div`
@@ -330,17 +320,6 @@ const StrategyDetail: React.FC = () => {
     } finally {
       setBusy(false)
     }
-  }
-
-  const copy = (text: string) => {
-    navigator.clipboard
-      ?.writeText(text)
-      .then(() =>
-        toast('success', 'Copied to clipboard', undefined, { silent: true })
-      )
-      .catch(() =>
-        toast('error', 'Could not copy', undefined, { silent: true })
-      )
   }
 
   const back = (
@@ -620,7 +599,7 @@ const StrategyDetail: React.FC = () => {
               })}
             </span>
           </Line>
-          {s.leader && (
+          {s.leader && FEATURE_FLAGS.COPYTRADE && (
             <LinkButton
               style={{ marginTop: 8, alignSelf: 'flex-start' }}
               onClick={() => navigate(`/social/profile/${s.leader!.id}`)}
@@ -631,23 +610,21 @@ const StrategyDetail: React.FC = () => {
         </ListCard>
 
         <ListCard>
-          <CardTitle>On-chain vault</CardTitle>
+          <CardTitle>Vault</CardTitle>
           <Line>
-            <span>Vault contract</span>
+            <span>Address (reported)</span>
             {s.vaultAddress ? (
-              <Mono title={s.vaultAddress}>
-                {short(s.vaultAddress)}
-                <CopyBtn
-                  aria-label="Copy vault address"
-                  onClick={() => copy(s.vaultAddress!)}
-                >
-                  <Copy size={13} />
-                </CopyBtn>
-              </Mono>
+              <Mono title={s.vaultAddress}>{short(s.vaultAddress)}</Mono>
             ) : (
-              <span style={{ color: C.muted }}>Not linked yet</span>
+              <span style={{ color: C.muted }}>None reported</span>
             )}
           </Line>
+          {s.vaultAddress && (
+            <span style={{ fontSize: 12, color: C.muted }}>
+              Vault address as reported by the strategy owner; it is not
+              verified on-chain. Do not send funds to it directly.
+            </span>
+          )}
           <Line>
             <span>TVL</span>
             <span>{fmtUsd(s.vaultEquity)}</span>

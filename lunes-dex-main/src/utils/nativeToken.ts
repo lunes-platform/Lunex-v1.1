@@ -9,6 +9,9 @@
  */
 
 import type { Token } from '../pages/home/modals/chooseToken/tokenRegistry'
+import { resolveWlunesAddress } from '../config/contracts'
+import { readEnv } from './env'
+import { nativeGasReservePlanck } from './gasReserve'
 
 /** Placeholder address for the native coin. Never a valid base58 AccountId, so
  *  it must be mapped to the WLUNES routing address before any chain call. */
@@ -17,9 +20,10 @@ export const NATIVE_SENTINEL = 'native'
 /** LUNES and WLUNES share 8 decimals — no scaling differences. */
 export const NATIVE_DECIMALS = 8
 
-/** Gas buffer left untouched when the user taps "Max" on a native amount, so
- *  the transaction can still pay its fees. */
-export const GAS_RESERVE_LUNES = 0.1
+/** Gas buffer (in LUNES) left untouched on a native amount so the
+ *  transaction can still pay its fees. Mirrors utils/gasReserve, the single
+ *  source of truth (existential deposit + fee buffer). */
+export const GAS_RESERVE_LUNES = Number(nativeGasReservePlanck()) / 1e8
 
 /** Display token for the native coin. Selected/seen by the user; mapped to the
  *  WLUNES routing address (pools remain WLUNES/X) before contract calls. */
@@ -43,11 +47,13 @@ type TokenLike = {
 type TokenInput = string | TokenLike | null | undefined
 
 /** Resolve the on-chain WLUNES (wrapped native) contract address from env at
- *  call-time, mirroring config/contracts.ts. */
+ *  call-time. Same resolution as config/contracts.ts: one address, and empty
+ *  (fail closed) when the two variables disagree. */
 export const wlunesAddress = (): string =>
-  process.env.REACT_APP_TOKEN_WLUNES ||
-  process.env.REACT_APP_WNATIVE_CONTRACT ||
-  ''
+  resolveWlunesAddress(
+    readEnv(() => process.env.REACT_APP_TOKEN_WLUNES),
+    readEnv(() => process.env.REACT_APP_WNATIVE_CONTRACT)
+  )
 
 /** True for the native LUNES coin (by isNative flag, sentinel address, or
  *  LUNES symbol). False for WLUNES and every other token. */
@@ -131,4 +137,12 @@ export const classifyTrade = (
 export const maxNativeSpendable = (balance: number): number => {
   const spendable = balance - GAS_RESERVE_LUNES
   return spendable > 0 ? spendable : 0
+}
+
+/** Planck (8 decimals) → LUNES decimal string, no float math. */
+export const formatPlanck = (planck: bigint): string => {
+  const s = planck.toString().padStart(NATIVE_DECIMALS + 1, '0')
+  const int = s.slice(0, -NATIVE_DECIMALS)
+  const frac = s.slice(-NATIVE_DECIMALS).replace(/0+$/, '')
+  return frac ? `${int}.${frac}` : int
 }

@@ -2,11 +2,11 @@ import { SubstrateEvent } from '@subql/types'
 import { SpotSettlementEvent } from '../types'
 import { makeEventId } from './utils'
 import {
-  labelGuard,
   decodeSpotTransfer,
   decodeTradeSettled,
   pairSymbolFromTokens,
 } from './contractEvents'
+import { acceptContractEvent } from './allowlist'
 
 // ─── spot_settlement: Deposit ──────────────────────────────────────────────
 export async function handleSpotDeposit(event: SubstrateEvent): Promise<void> {
@@ -15,8 +15,8 @@ export async function handleSpotDeposit(event: SubstrateEvent): Promise<void> {
   const timestamp = block.timestamp ?? new Date()
   const extrinsicHash = extrinsic?.extrinsic.hash.toString() ?? undefined
 
-  // Discriminate by ink! string topic; bail on any non-Deposit event.
-  const raw = labelGuard(event, [
+  // Accept only Deposit events of the allowlisted spot settlement contract.
+  const raw = await acceptContractEvent(event, 'spotSettlement', [
     'SpotSettlement::DepositNative',
     'SpotSettlement::DepositPSP22',
   ])
@@ -57,8 +57,8 @@ export async function handleSpotWithdraw(event: SubstrateEvent): Promise<void> {
   const timestamp = block.timestamp ?? new Date()
   const extrinsicHash = extrinsic?.extrinsic.hash.toString() ?? undefined
 
-  // Discriminate by ink! string topic; bail on any non-Withdraw event.
-  const raw = labelGuard(event, [
+  // Accept only Withdraw events of the allowlisted spot settlement contract.
+  const raw = await acceptContractEvent(event, 'spotSettlement', [
     'SpotSettlement::WithdrawNative',
     'SpotSettlement::WithdrawPSP22',
   ])
@@ -102,8 +102,10 @@ export async function handleSpotSettled(event: SubstrateEvent): Promise<void> {
   const timestamp = block.timestamp ?? new Date()
   const extrinsicHash = extrinsic?.extrinsic.hash.toString() ?? undefined
 
-  // Discriminate by ink! string topic; bail on any non-TradeSettled event.
-  const raw = labelGuard(event, ['SpotSettlement::TradeSettled'])
+  // Accept only the TradeSettled event of the allowlisted spot settlement contract.
+  const raw = await acceptContractEvent(event, 'spotSettlement', [
+    'SpotSettlement::TradeSettled',
+  ])
   if (!raw) return
 
   const decoded = decodeTradeSettled(raw.payload)

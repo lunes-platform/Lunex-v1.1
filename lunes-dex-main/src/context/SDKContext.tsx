@@ -10,6 +10,7 @@ import React, {
 } from 'react'
 import { contractService } from '../services/contractService'
 import type { PairInfo } from '../services/contractService'
+import { isTxPipelineError } from '../services/txPipeline'
 import type { GovernanceProposal, ListingStats } from '../utils/staking'
 import type { InjectedAccountWithMeta } from '@polkadot/extension-inject/types'
 import { CONTRACTS, NETWORK as NET_CONFIG } from '../config/contracts'
@@ -179,7 +180,14 @@ const NETWORK = NET_CONFIG.name
 // Utilitários de Tratamento de Erro Substrate
 const parseBlockchainError = (err: unknown): string => {
   if (!err) return 'Unknown error occurred'
+  // The tx pipeline already produces a complete user-facing message.
+  if (isTxPipelineError(err)) return err.message
   const message = err instanceof Error ? err.message : String(err)
+
+  // Pool rejection: the account cannot pay the transaction fee.
+  if (/Inability to pay some fees/i.test(message)) {
+    return 'Not enough LUNES to pay the network fee. Top up LUNES and try again.'
+  }
 
   // Polkadot.js extension cancellations
   if (message.includes('Cancelled') || message.includes('Rejected')) {
@@ -213,6 +221,8 @@ const parseBlockchainError = (err: unknown): string => {
     return 'Insufficient LUNES balance for transaction fees'
   if (message.includes('contracts.OutOfGas'))
     return 'Out of Gas error. Transaction reverted.'
+  if (message.includes('contracts.ContractTrapped'))
+    return 'The contract stopped with an internal error (contracts.ContractTrapped). The call was reverted.'
 
   // Return formatted or slice the huge string
   return message.length > 100 ? `${message.slice(0, 100)}...` : message

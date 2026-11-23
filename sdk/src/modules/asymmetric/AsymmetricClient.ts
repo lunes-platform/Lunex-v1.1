@@ -43,10 +43,11 @@ function signedReadHeaders(signed: {
  *   pairAddress: '5F3sa2...',
  *   isAutoRebalance: true,
  *   profitTargetBps: 500,
- *   buyCurve: { k: '1000000000', leverageL: '0', allocationC: 1,
- *               maxCapacityX0: '5000000000', gamma: 3, feeTargetBps: 30 },
+ *   // Amounts are human token units (decimal strings), not plancks.
+ *   buyCurve: { k: '1000', leverageL: '0', allocationC: 1,
+ *               maxCapacityX0: '5000', gamma: 3, feeTargetBps: 30 },
  *   sellCurve: { k: '0', leverageL: '0', allocationC: 1,
- *                maxCapacityX0: '5000000000', gamma: 2, feeTargetBps: 30 },
+ *                maxCapacityX0: '5000', gamma: 2, feeTargetBps: 30 },
  * }, userAddress);
  * ```
  */

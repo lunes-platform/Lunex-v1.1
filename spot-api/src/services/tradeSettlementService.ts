@@ -13,6 +13,14 @@ import { DEFAULT_TX_TIMEOUT_MS } from '../utils/txWithTimeout';
 const RETRY_DELAYS_MS = [5_000, 15_000, 60_000, 300_000, 900_000];
 
 /**
+ * Retry delay after a failure NOT attributable to the trade (node
+ * unreachable, settlement init failed, RPC error before broadcast). Such an
+ * attempt is given back, so it never walks RETRY_DELAYS_MS towards the
+ * terminal FAILED (nextSettlementRetryAt = null).
+ */
+export const INFRASTRUCTURE_RETRY_DELAY_MS = 30_000;
+
+/**
  * Slack for GRANDPA finality under load on top of the tx timeout. A worker
  * holding a SETTLING claim is still legitimately waiting for finality until
  * at least DEFAULT_TX_TIMEOUT_MS has elapsed.
@@ -202,12 +210,13 @@ async function markTradesSettling(inputs: TradeSettlementInput[]) {
     }
   }
 
-  return { attemptsByTradeId, claimedInputs };
+  return { attemptsByTradeId, claimedInputs, claimedAt: startedAt };
 }
 
 async function applySettlementResults(
   results: SettlementResult[],
   attemptsByTradeId: Map<string, number>,
+  claimedAt: Date,
 ) {
   const settledAt = new Date();
 
@@ -224,7 +233,10 @@ async function applySettlementResults(
   await prisma.$transaction(async (tx) => {
     for (const result of results) {
       const attempts = attemptsByTradeId.get(result.tradeId) || 1;
-      const where = { id: result.tradeId, settlementAttempts: attempts };
+      let where: Prisma.TradeWhereInput = {
+        id: result.tradeId,
+        settlementAttempts: attempts,
+      };
       let data: Prisma.TradeUpdateManyMutationInput;
 
       if (result.status === 'SETTLED') {
@@ -250,6 +262,25 @@ async function applySettlementResults(
             result.error || 'unknown'
           }`,
           nextSettlementRetryAt: null,
+        };
+      } else if (result.infrastructureFailure) {
+        // Not the trade's fault and nothing was broadcast: give the attempt
+        // back and retry later, however many times it takes. Giving it back
+        // is only sound for this worker's own live claim that never
+        // persisted a submission marker, hence the stricter guard.
+        where = {
+          ...where,
+          settlementStatus: 'SETTLING',
+          lastSettlementAttemptAt: claimedAt,
+          submittedTxHash: null,
+        };
+        data = {
+          settlementStatus: 'FAILED',
+          settlementAttempts: { decrement: 1 },
+          settlementError: result.error || 'Settlement infrastructure failure',
+          nextSettlementRetryAt: new Date(
+            Date.now() + INFRASTRUCTURE_RETRY_DELAY_MS,
+          ),
         };
       } else {
         // Definitive failure (nothing broadcast, or it can never land): the
@@ -304,12 +335,13 @@ function buildBroadcastHook(attemptsByTradeId: Map<string, number>) {
 }
 
 async function processAttempt(inputs: TradeSettlementInput[]) {
-  const { attemptsByTradeId, claimedInputs } = await markTradesSettling(inputs);
+  const { attemptsByTradeId, claimedInputs, claimedAt } =
+    await markTradesSettling(inputs);
   if (claimedInputs.length === 0) return [];
   const results = await settlementService.settleTrades(claimedInputs, {
     onBeforeBroadcast: buildBroadcastHook(attemptsByTradeId),
   });
-  await applySettlementResults(results, attemptsByTradeId);
+  await applySettlementResults(results, attemptsByTradeId, claimedAt);
 
   // Credit SPOT affiliate commissions only for trades that actually settled
   // on-chain (fail-closed: SKIPPED/FAILED never earn commission — parity with

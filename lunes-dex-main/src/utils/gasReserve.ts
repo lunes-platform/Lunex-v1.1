@@ -51,6 +51,26 @@ export const maxSpendableNative = (
   }
 }
 
+/** True when a typed amount (raw units) is more than the user can spend:
+ *  for native LUNES that is balance − reserve, so the network fee can still
+ *  be paid; for PSP22 tokens the whole balance. Unreadable input → true. */
+export const exceedsSpendable = (
+  amountRaw: string,
+  balanceRaw: string,
+  isNative: boolean,
+  reserve: bigint = nativeGasReservePlanck()
+): boolean => {
+  try {
+    const amount = BigInt(amountRaw || '0')
+    const limit = isNative
+      ? BigInt(maxSpendableNative(balanceRaw, reserve))
+      : BigInt(balanceRaw || '0')
+    return amount > limit
+  } catch {
+    return true
+  }
+}
+
 /** `num/den` of a balance for the 50% / MAX buttons. For native LUNES the
  *  result is capped at the spendable amount (balance − reserve). */
 export const balanceFraction = (

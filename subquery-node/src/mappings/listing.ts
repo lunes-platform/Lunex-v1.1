@@ -6,12 +6,12 @@ import {
   dateToIsoDate,
 } from './utils';
 import {
-  labelGuard,
   decodeTokenListed,
   decodeFeeDistributed,
   decodeLiquidityLocked,
   decodeLiquidityUnlocked,
 } from './contractEvents';
+import { acceptContractEvent } from './allowlist';
 
 // ── ListingManager: TokenListed ────────────────────────────────
 export async function handleTokenListed(event: SubstrateEvent): Promise<void> {
@@ -21,8 +21,10 @@ export async function handleTokenListed(event: SubstrateEvent): Promise<void> {
   const extrinsicHash = extrinsic?.extrinsic.hash.toString() ?? undefined;
   const signer = extrinsic?.extrinsic.signer?.toString() ?? undefined;
 
-  // Discriminate by ink! string topic; bail on any non-TokenListed event.
-  const raw = labelGuard(event, ['ListingManager::TokenListed']);
+  // Accept only the TokenListed event of the allowlisted listing manager.
+  const raw = await acceptContractEvent(event, 'listingManager', [
+    'ListingManager::TokenListed',
+  ]);
   if (!raw) return;
 
   const decoded = decodeTokenListed(raw.payload);
@@ -77,8 +79,10 @@ export async function handleLiquidityLocked(
   const extrinsicHash = extrinsic?.extrinsic.hash.toString() ?? undefined;
   const signer = extrinsic?.extrinsic.signer?.toString() ?? undefined;
 
-  // Discriminate by ink! string topic; bail on any non-LiquidityLocked event.
-  const raw = labelGuard(event, ['LiquidityLock::LiquidityLocked']);
+  // Accept only the LiquidityLocked event of the allowlisted liquidity lock.
+  const raw = await acceptContractEvent(event, 'liquidityLock', [
+    'LiquidityLock::LiquidityLocked',
+  ]);
   if (!raw) return;
 
   const decoded = decodeLiquidityLocked(raw.payload);
@@ -133,8 +137,10 @@ export async function handleFeeDistributed(
   const extrinsicHash = extrinsic?.extrinsic.hash.toString() ?? undefined;
   const signer = extrinsic?.extrinsic.signer?.toString() ?? undefined;
 
-  // Discriminate by ink! string topic; bail on any non-FeeDistributed event.
-  const raw = labelGuard(event, ['ListingManager::FeeDistributed']);
+  // Accept only the FeeDistributed event of the allowlisted listing manager.
+  const raw = await acceptContractEvent(event, 'listingManager', [
+    'ListingManager::FeeDistributed',
+  ]);
   if (!raw) return;
 
   const decoded = decodeFeeDistributed(raw.payload);
@@ -186,8 +192,10 @@ export async function handleLiquidityUnlocked(
   const extrinsicHash = extrinsic?.extrinsic.hash.toString() ?? undefined;
   const signer = extrinsic?.extrinsic.signer?.toString() ?? undefined;
 
-  // Discriminate by ink! string topic; bail on any non-LiquidityUnlocked event.
-  const raw = labelGuard(event, ['LiquidityLock::LiquidityUnlocked']);
+  // Accept only the LiquidityUnlocked event of the allowlisted liquidity lock.
+  const raw = await acceptContractEvent(event, 'liquidityLock', [
+    'LiquidityLock::LiquidityUnlocked',
+  ]);
   if (!raw) return;
 
   const decoded = decodeLiquidityUnlocked(raw.payload);

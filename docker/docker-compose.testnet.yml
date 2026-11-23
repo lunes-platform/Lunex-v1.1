@@ -23,6 +23,11 @@
 #   testnet_public    nginx (80/443) + certbot
 # =============================================================================
 
+# Own compose project name: without it both this stack and the production stack
+# default to the directory name ("docker"), so they would share volumes
+# (certbot-etc, ...) and `up` would treat each other's containers as its own.
+name: lunex-testnet
+
 x-hardening: &hardening
   security_opt:
     - no-new-privileges:true
@@ -32,7 +37,7 @@ services:
   # ── PostgreSQL (testnet isolated DB) ──
   postgres:
     <<: *hardening
-    image: postgres:15-alpine
+    image: postgres:15.8-alpine
     restart: unless-stopped
     command:
       - "postgres"
@@ -65,7 +70,7 @@ services:
   # restarts; requirepass closes the unauthenticated socket.
   redis:
     <<: *hardening
-    image: redis:7-alpine
+    image: redis:7.2.5-alpine
     restart: unless-stopped
     command: >-
       redis-server
@@ -103,14 +108,18 @@ services:
       DATABASE_URL: postgresql://${DB_USER:-lunex}:${DB_PASSWORD}@postgres:5432/lunex_testnet?schema=public
       PORT: 4000
       WS_PORT: 4001
+      # Service-to-service listener (admin server actions, healthcheck); never published.
+      INTERNAL_HTTP_PORT: 4002
       # Connects to PUBLIC Lunes Testnet — needs testnet_egress
       LUNES_WS_URL: ${LUNES_TESTNET_WS_URL:-wss://testnet.lunes.io}
       LUNES_GENESIS_HASH: ${TESTNET_GENESIS_HASH:?Set TESTNET_GENESIS_HASH in .env.testnet}
       SIGNING_DOMAIN: ${TESTNET_DOMAIN:-lunex-sandbox.lunes.io}
       PUBLIC_API_ORIGIN: ${PUBLIC_API_ORIGIN:-https://lunex-sandbox.lunes.io}
       RELAYER_SEED: ${RELAYER_SEED:?Set RELAYER_SEED in .env.testnet}
-      BRIDGE_ADMIN_SEED: ${BRIDGE_ADMIN_SEED:?Set BRIDGE_ADMIN_SEED in .env.testnet}
       ATTESTOR_SEED: ${ATTESTOR_SEED:?Set ATTESTOR_SEED in .env.testnet}
+      # Explicit, required switches (no silent default that disables settlement).
+      SETTLEMENT_ENABLED: ${SETTLEMENT_ENABLED:?Set SETTLEMENT_ENABLED in .env.testnet (true or false)}
+      VAULT_RECONCILIATION_ENABLED: ${VAULT_RECONCILIATION_ENABLED:?Set VAULT_RECONCILIATION_ENABLED in .env.testnet (true or false)}
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
       MATCHING_LOCK_TTL_MS: ${MATCHING_LOCK_TTL_MS:-30000}
       MATCHING_LOCK_WAIT_MS: ${MATCHING_LOCK_WAIT_MS:-2000}
@@ -134,14 +143,16 @@ services:
       TREASURY_ADDRESS: ${TESTNET_TREASURY_ADDRESS:-}
       STAKING_CONTRACT_ADDRESS: ${TESTNET_STAKING_CONTRACT:-}
       STAKING_CONTRACT_METADATA_PATH: ${STAKING_CONTRACT_METADATA_PATH:-./abis/Staking.json}
-      LISTING_MANAGER_CONTRACT_ADDRESS: ${TESTNET_LISTING_MANAGER_CONTRACT:-}
+      # Listing proofs (SUBQUERY_ENABLED) are only valid for these contracts.
+      LISTING_MANAGER_CONTRACT_ADDRESS: ${TESTNET_LISTING_MANAGER_CONTRACT:?Set TESTNET_LISTING_MANAGER_CONTRACT in .env.testnet}
+      LIQUIDITY_LOCK_CONTRACT_ADDRESS: ${TESTNET_LIQUIDITY_LOCK_CONTRACT:?Set TESTNET_LIQUIDITY_LOCK_CONTRACT in .env.testnet}
       ADMIN_SECRET: ${ADMIN_SECRET:?Set ADMIN_SECRET in .env.testnet}
       SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET in .env.testnet}
     networks:
       - testnet_internal
       - testnet_egress
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4000/health || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4002/health || exit 1"]
       interval: 15s
       timeout: 5s
       retries: 5
@@ -193,8 +204,19 @@ services:
         REACT_APP_SIGNING_DOMAIN: ${TESTNET_DOMAIN:-lunex-sandbox.lunes.io}
         REACT_APP_NATIVE_EXISTENTIAL_DEPOSIT_LUNES: ${NATIVE_EXISTENTIAL_DEPOSIT_LUNES:-}
         REACT_APP_NATIVE_FEE_BUFFER_LUNES: ${NATIVE_FEE_BUFFER_LUNES:-}
-        REACT_APP_ENABLE_STAKING: "true"
-        REACT_APP_ENABLE_REWARDS: "true"
+        # Mode flags (feature-flag contract): explicit on every build. Unset means on;
+        # set TESTNET_ENABLE_<MODE>=false to switch a mode off (operational kill switch).
+        REACT_APP_ENABLE_STAKING: ${TESTNET_ENABLE_STAKING:-true}
+        REACT_APP_ENABLE_SPOT: ${TESTNET_ENABLE_SPOT:-true}
+        REACT_APP_ENABLE_LISTING: ${TESTNET_ENABLE_LISTING:-true}
+        REACT_APP_ENABLE_MARGIN: ${TESTNET_ENABLE_MARGIN:-true}
+        REACT_APP_ENABLE_ASYMMETRIC: ${TESTNET_ENABLE_ASYMMETRIC:-true}
+        REACT_APP_ENABLE_GOVERNANCE: ${TESTNET_ENABLE_GOVERNANCE:-true}
+        REACT_APP_ENABLE_REWARDS: ${TESTNET_ENABLE_REWARDS:-true}
+        REACT_APP_ENABLE_AFFILIATES: ${TESTNET_ENABLE_AFFILIATES:-true}
+        REACT_APP_ENABLE_COPYTRADE: ${TESTNET_ENABLE_COPYTRADE:-true}
+        REACT_APP_ENABLE_AGENTS: ${TESTNET_ENABLE_AGENTS:-true}
+        REACT_APP_ENABLE_FAUCET: ${TESTNET_ENABLE_FAUCET:-true}
         REACT_APP_DEV_MODE: "false"
     restart: unless-stopped
     depends_on:
@@ -225,6 +247,9 @@ services:
       NEXTAUTH_URL: ${NEXTAUTH_URL:-https://lunex-sandbox.lunes.io/admin}
       NEXTAUTH_SECRET: ${NEXTAUTH_SECRET:?Set NEXTAUTH_SECRET in .env.testnet}
       NEXT_PUBLIC_API_URL: http://api:4000
+      # Server actions call the API with the admin bearer secret.
+      SPOT_API_URL: http://api:4002
+      ADMIN_SECRET: ${ADMIN_SECRET:?Set ADMIN_SECRET in .env.testnet}
       PORT: "3001"
     networks:
       - testnet_internal
@@ -354,7 +379,7 @@ services:
   # the entrypoint is exec'd explicitly so the template step still runs.
   nginx:
     <<: *hardening
-    image: nginx:1.25-alpine
+    image: nginx:1.25.5-alpine
     restart: unless-stopped
     depends_on:
       - api
@@ -385,7 +410,9 @@ services:
 
   # ── Certbot ──
   certbot:
-    image: certbot/certbot
+    <<: *hardening
+    image: certbot/certbot:v2.11.0
+    restart: unless-stopped
     depends_on:
       - nginx
     volumes:

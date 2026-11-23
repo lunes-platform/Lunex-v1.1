@@ -1,4 +1,72 @@
 groups:
+  # ── Monitoring pipeline ────────────────────────────────────────────────────
+  - name: lunex_monitoring
+    interval: 30s
+    rules:
+      # Dead-man's switch: always firing. Alertmanager routes it to the
+      # external heartbeat endpoint (DEADMAN_WEBHOOK_URL); when the pings stop
+      # the external service pages, proving the alert path itself is down.
+      - alert: Watchdog
+        expr: vector(1)
+        labels:
+          severity: none
+        annotations:
+          summary: 'Alerting pipeline heartbeat'
+          description: 'Always firing on purpose. If the external heartbeat stops arriving, Prometheus, Alertmanager or the network path to the receivers is broken.'
+
+      # Every scrape target except the two with their own, more specific alert.
+      # Probe jobs report up == 0 only when the blackbox exporter itself is down.
+      - alert: ScrapeTargetDown
+        expr: up{job!~"lunex_api|listing_relayer"} == 0
+        for: 5m
+        labels:
+          severity: critical
+          environment: production
+        annotations:
+          summary: 'Scrape target {{ $labels.job }} is down'
+          description: 'Prometheus cannot scrape {{ $labels.instance }} (job {{ $labels.job }}) for 5 minutes; every alert that depends on it is blind.'
+
+      - alert: PublicEndpointDown
+        expr: probe_success{job="http_probe"} == 0
+        for: 3m
+        labels:
+          severity: critical
+          environment: production
+        annotations:
+          summary: 'Public endpoint {{ $labels.instance }} is not answering'
+          description: 'The external HTTPS probe of {{ $labels.instance }} has failed for 3 minutes.'
+          runbook: 'docs/runbooks/api-down.md'
+
+      - alert: AlertmanagerNotificationsFailing
+        expr: increase(alertmanager_notifications_failed_total[10m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+          environment: production
+        annotations:
+          summary: 'Alertmanager failed to deliver notifications via {{ $labels.integration }}'
+          description: '{{ $value }} failed {{ $labels.integration }} deliveries in the last 10 minutes; some alerts are not reaching a human.'
+
+      - alert: PrometheusNotificationsDropped
+        expr: increase(prometheus_notifications_dropped_total[10m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+          environment: production
+        annotations:
+          summary: 'Prometheus dropped alerts before reaching Alertmanager'
+          description: '{{ $value }} alert notifications were dropped in the last 10 minutes.'
+
+      - alert: PrometheusRuleEvaluationFailures
+        expr: increase(prometheus_rule_evaluation_failures_total[10m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+          environment: production
+        annotations:
+          summary: 'Prometheus alert rules fail to evaluate'
+          description: '{{ $value }} rule evaluation failures in the last 10 minutes; some alerts are not being computed.'
+
   # ── API / Backend ──────────────────────────────────────────────────────────
   - name: lunex_api
     interval: 30s
@@ -78,6 +146,20 @@ groups:
         annotations:
           summary: 'Order settlement backlog growing'
           description: '{{ $value }} settlements pending — possible blockchain connectivity issue.'
+          runbook: 'docs/runbooks/settlement-backlog.md'
+
+      # Proxy for a stalled settlement queue, built only on the existing
+      # lunex_pending_settlements gauge: the queue has not been empty once in an
+      # hour. A precise "oldest pending age" gauge is still to be exported.
+      - alert: SettlementQueueNeverDrains
+        expr: min_over_time(lunex_pending_settlements[1h]) > 0
+        for: 0m
+        labels:
+          severity: warning
+          category: blockchain
+        annotations:
+          summary: 'Settlement queue has not been empty for an hour'
+          description: 'At least {{ $value }} settlement(s) were pending at every sample of the last hour; settlement may be stalled.'
           runbook: 'docs/runbooks/settlement-backlog.md'
 
       # BE-07: a settle_trade was broadcast but its outcome is unknown. The
@@ -223,6 +305,28 @@ groups:
           description: 'Memory usage above 90% on {{ $labels.instance }}.'
           runbook: 'docs/runbooks/host-resources.md'
 
+      - alert: NodeTextfileScrapeError
+        expr: node_textfile_scrape_error == 1
+        for: 10m
+        labels:
+          severity: warning
+          environment: production
+        annotations:
+          summary: 'node-exporter cannot read the backup textfile metrics'
+          description: 'The textfile collector reports an error; backup metrics may be stale or missing.'
+          runbook: 'docs/runbooks/database.md'
+
+      - alert: NginxDown
+        expr: nginx_up == 0
+        for: 2m
+        labels:
+          severity: critical
+          environment: production
+        annotations:
+          summary: 'nginx stub_status is not reachable'
+          description: 'nginx-exporter cannot read nginx stub_status for 2 minutes; the public entry point may be down.'
+          runbook: 'docs/runbooks/api-down.md'
+
       - alert: DiskSpaceLow
         expr: |
           (node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}) * 100 < 15
@@ -262,13 +366,26 @@ groups:
           description: 'Database unreachable for >1 minute. All API operations will fail.'
           runbook: 'docs/runbooks/database.md'
 
+      - alert: PostgresExporterReportsDown
+        # pg_up comes from postgres-exporter itself and, unlike lunex_db_healthy,
+        # keeps a sample while the API is down.
+        expr: pg_up == 0
+        for: 2m
+        labels:
+          severity: critical
+          environment: production
+        annotations:
+          summary: 'PostgreSQL is not accepting connections (postgres-exporter)'
+          description: 'postgres-exporter cannot query the database for 2 minutes.'
+          runbook: 'docs/runbooks/database.md'
+
       - alert: DatabaseBackupFailed
         # Métrica vem do postgres-exporter (postgres-exporter-queries.yml),
         # gravada pelo backup.sh. Valor 0 = nunca houve backup com sucesso.
         expr: (time() - max(lunex_last_backup_timestamp_seconds)) > 86400 * 1.5
         for: 0m
         labels:
-          severity: warning
+          severity: critical
           environment: production
         annotations:
           summary: 'Database backup overdue (>36h)'
@@ -281,11 +398,59 @@ groups:
         expr: absent(lunex_last_backup_timestamp_seconds)
         for: 15m
         labels:
-          severity: warning
+          severity: critical
           environment: production
         annotations:
           summary: 'Backup monitoring metric is absent'
           description: 'lunex_last_backup_timestamp_seconds não está sendo exportada — cobertura de backup cega.'
+          runbook: 'docs/runbooks/database.md'
+
+      # Textfile metrics written by backup.sh into the backup volume and
+      # exported by node-exporter. They exist even when the database is down.
+      - alert: BackupLastRunFailed
+        expr: lunex_backup_last_run_success == 0
+        for: 0m
+        labels:
+          severity: critical
+          environment: production
+        annotations:
+          summary: 'The last database backup run failed'
+          description: 'backup.sh exited non-zero (dump, verification or upload). The previous verified archive is the latest recoverable state.'
+          runbook: 'docs/runbooks/database.md'
+
+      - alert: BackupArchiveStale
+        expr: (time() - lunex_backup_last_success_timestamp_seconds) > 86400 * 1.5
+        for: 0m
+        labels:
+          severity: critical
+          environment: production
+        annotations:
+          summary: 'No verified database backup for more than 36h'
+          description: 'The newest verified and uploaded archive is {{ $value | humanizeDuration }} old (a 1970 timestamp means never).'
+          runbook: 'docs/runbooks/database.md'
+
+      - alert: BackupArchiveNotOffsite
+        expr: lunex_backup_last_success_timestamp_seconds > 0 and lunex_backup_last_offsite_verified == 0
+        for: 0m
+        labels:
+          severity: critical
+          environment: production
+        annotations:
+          summary: 'The newest database backup is not stored off-host'
+          description: 'The last verified archive was not uploaded and size-checked in the object store (local-only mode?).'
+          runbook: 'docs/runbooks/database.md'
+
+      - alert: BackupHeartbeatMissing
+        # Fail-closed: no textfile metric at all means the scheduler never
+        # ran, the backup volume is not mounted, or node-exporter cannot read it.
+        expr: absent(lunex_backup_last_run_success)
+        for: 30m
+        labels:
+          severity: critical
+          environment: production
+        annotations:
+          summary: 'Backup heartbeat metric is absent'
+          description: 'lunex_backup_last_run_success is not exported; backups may not be running at all.'
           runbook: 'docs/runbooks/database.md'
 
       - alert: DatabaseConnectionPoolExhausted
@@ -314,6 +479,19 @@ groups:
         annotations:
           summary: 'Redis is down'
           description: 'Redis unavailable — nonce management and rate limiting are disabled.'
+          runbook: 'docs/runbooks/redis.md'
+
+      - alert: RedisExporterReportsDown
+        # redis_up comes from redis-exporter itself and keeps a sample while
+        # the API is down.
+        expr: redis_up == 0
+        for: 2m
+        labels:
+          severity: critical
+          environment: production
+        annotations:
+          summary: 'Redis is not answering (redis-exporter)'
+          description: 'redis-exporter cannot reach Redis for 2 minutes.'
           runbook: 'docs/runbooks/redis.md'
 
       - alert: RedisHighMemory

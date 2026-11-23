@@ -18,16 +18,15 @@
  * extension, resolve only once the block is finalized.
  */
 import { ContractPromise } from '@polkadot/api-contract'
-import { getSignerFor } from '../wallet/activeWallet'
 import ListingManagerABI from '../abis/ListingManager.json'
 import PairABI from '../abis/Pair.json'
 import { CONTRACTS, NETWORK, TOKENS } from '../config/contracts'
 import contractService from './contractService'
-
-const DRY_GAS = {
-  refTime: BigInt('100000000000'),
-  proofSize: BigInt('2000000')
-}
+import {
+  decodeDispatchError,
+  makeDryRunGas,
+  sendContractTx
+} from './txPipeline'
 
 export const LISTING_MANAGER_ADDRESS: string = CONTRACTS.LISTING_MANAGER
 export const LISTING_FEE_TOKEN: string =
@@ -100,6 +99,19 @@ const toBig = (v: unknown): bigint => {
 const pick = (o: Record<string, unknown>, camel: string, snake: string) =>
   o[camel] ?? o[snake]
 
+const errorKey = (e: unknown): string =>
+  typeof e === 'string'
+    ? e
+    : e && typeof e === 'object'
+      ? Object.keys(e as object)[0]
+      : String(e)
+
+/** Readable message for a ListingManager / LangError `Err` payload. */
+const describeListingError = (e: unknown): string => {
+  const key = errorKey(e)
+  return CONTRACT_ERRORS[key] ?? `Contract error: ${key}`
+}
+
 /**
  * Unwraps ink! 4 `Result<Result<T, Error>, LangError>` JSON. Throws a
  * readable error for `Err` variants.
@@ -108,14 +120,7 @@ const unwrap = (json: unknown): unknown => {
   let cur = json as Record<string, unknown> | null
   for (let depth = 0; depth < 2 && cur && typeof cur === 'object'; depth++) {
     if ('err' in cur || 'Err' in cur) {
-      const e = cur.err ?? cur.Err
-      const key =
-        typeof e === 'string'
-          ? e
-          : e && typeof e === 'object'
-            ? Object.keys(e as object)[0]
-            : String(e)
-      throw new Error(CONTRACT_ERRORS[key] ?? `Contract error: ${key}`)
+      throw new Error(describeListingError(cur.err ?? cur.Err))
     }
     if ('ok' in cur || 'Ok' in cur) {
       cur = (cur.ok ?? cur.Ok) as Record<string, unknown> | null
@@ -124,23 +129,6 @@ const unwrap = (json: unknown): unknown => {
     break
   }
   return cur
-}
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-const decodeDispatchError = (api: any, dispatchError: any): string => {
-  try {
-    if (dispatchError?.isModule) {
-      const { section, name } = api.registry.findMetaError(
-        dispatchError.asModule
-      )
-      if (section === 'contracts' && name === 'ContractReverted')
-        return 'The contract reverted — nothing was charged.'
-      return `${section}.${name}`
-    }
-  } catch {
-    // fall through
-  }
-  return String(dispatchError)
 }
 
 // ── Contracts ────────────────────────────────────────────────────
@@ -156,8 +144,7 @@ const getApi = async () => {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const dryGas = async (): Promise<any> =>
-  (await getApi()).registry.createType('WeightV2', DRY_GAS)
+const dryGas = async (): Promise<any> => makeDryRunGas(await getApi())
 
 const manager = async (): Promise<ContractPromise> => {
   if (!isListingContractConfigured())
@@ -196,8 +183,9 @@ const query = async (
 }
 
 /**
- * Dry-run → sign → wait for finalization. Resolves the extrinsic hash only
- * when the block holding it is finalized without a dispatch error.
+ * Dry-run → sign → wait for finalization through the shared pipeline
+ * (txPipeline). Resolves the extrinsic hash only when the block holding it
+ * is finalized without a dispatch error.
  */
 const sendFinalized = async (
   contract: ContractPromise,
@@ -206,55 +194,16 @@ const sendFinalized = async (
   args: unknown[],
   onBroadcast?: () => void
 ): Promise<string> => {
-  const api = await getApi()
-  const q = contract.query[method]
-  const tx = contract.tx[method]
-  if (!q || !tx) throw new Error(`Contract message ${method} not found in ABI`)
-
-  const { gasRequired, result, output } = await q(
-    signer,
-    { gasLimit: await dryGas(), storageDepositLimit: null },
-    ...args
-  )
-  if (result.isErr) throw new Error(decodeDispatchError(api, result.asErr))
-  unwrap(output?.toJSON()) // throws on Err(..) before the wallet opens
-
-  const walletSigner = getSignerFor(signer)
-  return new Promise<string>((resolve, reject) => {
-    let broadcast = false
-    let unsub: (() => void) | undefined
-    tx({ gasLimit: gasRequired, storageDepositLimit: null }, ...args)
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      .signAndSend(signer, { signer: walletSigner }, (res: any) => {
-        if (!broadcast && !res.status.isFuture) {
-          broadcast = true
-          onBroadcast?.()
-        }
-        if (res.dispatchError) {
-          unsub?.()
-          reject(new Error(decodeDispatchError(api, res.dispatchError)))
-          return
-        }
-        if (
-          res.status.isDropped ||
-          res.status.isInvalid ||
-          res.status.isUsurped ||
-          res.status.isFinalityTimeout
-        ) {
-          unsub?.()
-          reject(new Error('The transaction was dropped by the network.'))
-          return
-        }
-        if (res.status.isFinalized) {
-          unsub?.()
-          resolve(res.txHash.toHex())
-        }
-      })
-      .then(u => {
-        unsub = u
-      })
-      .catch(reject)
+  const { txHash } = await sendContractTx({
+    api: await getApi(),
+    contract,
+    method,
+    address: signer,
+    args,
+    describeError: err => describeListingError(err),
+    onBroadcast
   })
+  return txHash
 }
 
 // ── Reads ────────────────────────────────────────────────────────

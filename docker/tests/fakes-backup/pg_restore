@@ -1,0 +1,17 @@
+#!/bin/sh
+echo "pg_restore $*" >> "$FAKE/log"
+case "$1" in
+  --list)
+    [ -f "$FAKE/toc_fail" ] && { echo "pg_restore: error: file is not a valid archive" >&2; exit 1; }
+    echo ';'
+    echo '; Archive created at fake'
+    if [ -f "$FAKE/toc_no_data" ]; then
+      echo '200; 1259 16401 TABLE public Order lunex'
+    else
+      echo '200; 1259 16401 TABLE public Order lunex'
+      echo '3000; 0 16401 TABLE DATA public Order lunex'
+    fi
+    exit 0 ;;
+esac
+[ -f "$FAKE/restore_fail" ] && { echo "pg_restore: error: could not execute query" >&2; exit 1; }
+exit 0

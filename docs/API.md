@@ -96,8 +96,36 @@ Authorization: Bearer lxs1.eyJ2Ijox...
 The session's `sub` must equal the address being read (exact, case-sensitive
 SS58 match). Responses: `401 { "error": "Invalid or expired session" }` when the
 token is invalid, expired or revoked; `401 { "error": "Session not valid for this address" }`
-on an address mismatch. Requests without a bearer keep the legacy signed-read
-behaviour unchanged.
+on an address mismatch. Requests without a bearer keep the signed-read
+behaviour, with the proof in the headers (below).
+
+#### Signed reads: proof in headers
+
+A signed `GET` read sends its proof in the request headers:
+
+```http
+X-Lunex-Nonce: <single-use nonce>
+X-Lunex-Timestamp: <unix ms>
+X-Lunex-Signature: <sr25519 signature>
+```
+
+Mutations that sign in the JSON body keep doing so. A proof that arrives only in
+the query string (`?nonce=...&signature=...`) is refused with
+`400 { "error": "...", "code": "SIGNED_PROOF_IN_URL" }` before the nonce is
+consumed; the response never echoes the signature. The same applies to a
+`timestamp` in the query when the nonce or signature already travel in the
+headers. When all three headers are present they win; a query that carries none
+of the proof parts is ordinary filtering and is left alone.
+
+Read-session bearer tokens and agent API keys work as before when the URL carries
+no proof. A request that sends a bearer token together with a `nonce` or
+`signature` in the query is still refused with `SIGNED_PROOF_IN_URL`. This also
+covers the public `GET /social/leaders/*` reads that take `viewerAddress`: with a
+proof in the query they answer 400 instead of falling back to public data; omit
+`viewerAddress` (or send the headers) to get the public or personalised view.
+
+Deprecation window: set `ALLOW_QUERY_SIGNED_READS=true` to accept the proof in
+the query string again (default `false` in every environment).
 
 Endpoints accepting a read session: `GET /orders`, `GET /trades?address=`,
 `GET /margin`, `GET /rewards/pending`, `GET /rewards/history`,
@@ -284,9 +312,11 @@ Recent trades for a pair.
 
 ---
 
-### `GET /trades?address=<wallet>&nonce=...&timestamp=...&signature=...` 🔏 Signature
+### `GET /trades?address=<wallet>` 🔏 Signature
 
 Trades for a specific wallet address.
+
+**Headers:** `X-Lunex-Nonce`, `X-Lunex-Timestamp`, `X-Lunex-Signature` (see "Signed reads: proof in headers").
 
 **Query:** `limit` (default 50, max 100), `offset` (default 0)
 
@@ -375,6 +405,24 @@ Important:
   "amountIn": 1000,
   "maxSlippageBps": 100
 }
+```
+
+---
+
+## Asymmetric Pair
+
+### `GET /asymmetric/contract-bundle`
+
+Public. Returns the asymmetric pair contract bundle (`.contract`: wasm plus
+metadata) that clients use to instantiate the pair. The server reads
+`abis/AsymmetricPair.contract`, or the file named by
+`ASYMMETRIC_CONTRACT_BUNDLE_PATH` (inside `abis/` in production).
+
+**Response `200`:** the bundle JSON.
+
+**Response `503`:** the bundle is not available on the server.
+```json
+{ "error": "Contract bundle unavailable", "code": "CONTRACT_BUNDLE_UNAVAILABLE" }
 ```
 
 ---
@@ -485,13 +533,17 @@ List all copy vaults.
 
 Get one vault by leader ID.
 
-### `GET /copytrade/positions?address=<wallet>&nonce=...&timestamp=...&signature=...` 🔏 Signature
+### `GET /copytrade/positions?address=<wallet>` 🔏 Signature
 
 Get a follower's positions across all vaults.
 
-### `GET /copytrade/activity?address=<wallet>&limit=50&nonce=...&timestamp=...&signature=...` 🔏 Signature
+**Headers:** `X-Lunex-Nonce`, `X-Lunex-Timestamp`, `X-Lunex-Signature` (see "Signed reads: proof in headers").
+
+### `GET /copytrade/activity?address=<wallet>&limit=50` 🔏 Signature
 
 Activity history (deposits, withdrawals, PnL).
+
+**Headers:** `X-Lunex-Nonce`, `X-Lunex-Timestamp`, `X-Lunex-Signature` (see "Signed reads: proof in headers").
 
 ### `POST /copytrade/vaults/:leaderId/deposit` 🔏 Signature
 
@@ -756,7 +808,8 @@ Get a listing by ID.
 
 ### `GET /listing/token/:tokenAddress`
 
-Get a listing by token contract address.
+Get a listing by token contract address. The account matches in any SS58
+prefix and as stored (legacy rows); `404` when the token is not listed.
 
 ### `GET /listing/owner/:address`
 
@@ -764,7 +817,8 @@ All listings by an owner wallet.
 
 ### `POST /listing`
 
-Create a new token listing (pending on-chain confirmation).
+Create a new token listing (pending on-chain confirmation). Wallet-signed;
+validation runs before the nonce is consumed.
 
 **Body:**
 ```json
@@ -773,25 +827,63 @@ Create a new token listing (pending on-chain confirmation).
   "tokenAddress": "5XYZ...",
   "tokenName": "My Token",
   "tokenSymbol": "MTK",
+  "tokenDecimals": 18,
   "tier": "BASIC",
-  "lpTokenAddress": "5LP...",
-  "lpAmount": "10000",
-  "lunesLiquidity": "5000",
+  "lunesLiquidity": "10000",
   "tokenLiquidity": "1000000"
 }
 ```
 
+- `ownerAddress` / `tokenAddress` / `pairAddress` / `lpTokenAddress`: valid
+  SS58 (any prefix) or 0x-hex account ids; stored in the canonical encoding.
+- `tokenDecimals`: integer `0..24`.
+- `lunesLiquidity` / `tokenLiquidity`: positive plain decimals (no exponent),
+  at most 18 integer and 24 fractional digits. The stored value keeps 18
+  fractional digits (truncated).
+- `lpAmount` (optional): raw on-chain LP units, integer string of 1-39 digits.
+- `txHash` (optional): `0x` + 64 hex. `onChainListingId` (optional): integer
+  `0..2147483647`.
+
+**Errors:** `400` validation / insufficient liquidity / token already listed,
+`401` bad signature, `409` `LISTING_ALREADY_EXISTS` (a concurrent duplicate
+lost the unique index).
+
 ### `POST /listing/:id/activate` ⛔ Admin
 
-Activate a listing after on-chain confirmation.
+Activate a listing after on-chain confirmation. The finalized
+`TokenListed` + `LiquidityLocked` events of `txHash` must come from the
+configured `LISTING_MANAGER_CONTRACT_ADDRESS` / `LIQUIDITY_LOCK_CONTRACT_ADDRESS`
+and match owner, token, pair, tier, ids and `lpAmount` (accounts compared by
+public key). Listing and lock are written in one transaction; `unlockAt` is
+the event's `unlock_timestamp`.
+
+**Body:** `onChainListingId`, `onChainLockId` (integers `0..2147483647`),
+`pairAddress`, `lpTokenAddress`, `lpAmount` (raw u128 digit string, 1-39
+digits), `txHash` (`0x` + 64 hex).
+
+`lpAmount` is always returned as a plain integer string (never `1e+21`).
+
+**Errors:** `400` invalid body / proof not found / listing not `PENDING`,
+`503` `LISTING_PROOF_NOT_CONFIGURED` (SubQuery or contract addresses missing).
 
 ### `POST /listing/:id/reject` ⛔ Admin
 
-Reject a listing.
+Reject a `PENDING` listing. `404` `LISTING_NOT_FOUND`, `409`
+`LISTING_NOT_PENDING` (an `ACTIVE` listing cannot be rejected).
 
 ### `POST /listing/lock/:lockId/withdraw`
 
-Withdraw a liquidity lock (after lock period expires).
+Mark a lock withdrawn. Wallet-signed; requires the `txHash` of a finalized
+`LiquidityUnlocked` event from the LiquidityLock contract for this lock, owner
+and amount. The off-chain unlock timer is not consulted.
+
+**Errors:** `400` not owner / already withdrawn / proof not found, `401` bad
+signature, `404` `LOCK_NOT_FOUND`, `503` `LISTING_PROOF_NOT_CONFIGURED`.
+
+### `POST /listing/lock/onchain/:onChainLockId/withdraw-finalized` ⛔ Admin
+
+Relayer variant of the withdraw, keyed by the on-chain lock id (integer
+`0..2147483647`; larger values answer `400`).
 
 ---
 

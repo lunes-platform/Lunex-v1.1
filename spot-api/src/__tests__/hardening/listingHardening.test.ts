@@ -49,7 +49,7 @@ const PNG = Buffer.concat([
 
 const FIELDS = {
   ownerAddress: '5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY',
-  tokenAddress: '5TokenAddressXYZ',
+  tokenAddress: '5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty',
   tokenName: 'Token',
   tokenSymbol: 'TKN',
   tier: 'BASIC',

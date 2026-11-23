@@ -1,5 +1,27 @@
 name: Lunex CI/CD
 
+# Release pipeline. Every gate below must pass for a deploy; there is no input
+# that skips tests or scans. The only manual shortcut is `rollback`, which runs
+# nothing but the rollback job (see `plan`).
+#
+# Repository variables read by the frontend build (names only; Settings ->
+# Secrets and variables -> Actions -> Variables). Prefix PROD_ is used for
+# main/production builds and SANDBOX_ for develop/sandbox builds, followed by
+# the build-arg name from docker/Dockerfile.frontend, for example
+# PROD_REACT_APP_SPOT_API_URL:
+#   required: REACT_APP_SPOT_API_URL, REACT_APP_GENESIS_HASH,
+#     REACT_APP_SIGNING_DOMAIN, REACT_APP_FACTORY_CONTRACT,
+#     REACT_APP_ROUTER_CONTRACT, REACT_APP_WNATIVE_CONTRACT and the mode flags
+#     REACT_APP_ENABLE_{STAKING,SPOT,LISTING,MARGIN,ASYMMETRIC,GOVERNANCE,
+#     REWARDS,AFFILIATES,COPYTRADE,AGENTS,FAUCET} ("true" or "false");
+#   required when the matching mode is "true": REACT_APP_SPOT_SETTLEMENT_CONTRACT,
+#     REACT_APP_STAKING_CONTRACT, REACT_APP_REWARDS_CONTRACT,
+#     REACT_APP_LISTING_MANAGER_CONTRACT, REACT_APP_COPY_VAULT_CONTRACT,
+#     REACT_APP_FAUCET_URL;
+#   optional: every other REACT_APP_* build arg of the Dockerfile.
+# The image build itself re-checks all of this and fails when a value is
+# missing or malformed.
+
 on:
   push:
     branches: [main, develop]
@@ -8,32 +30,87 @@ on:
   workflow_dispatch:
     inputs:
       environment:
-        description: 'Deployment target (prod | dev | rollback)'
+        description: 'Target: prod (from main only) | dev (sandbox) | rollback (production, previous known-good tag only)'
         required: true
         default: 'prod'
         type: choice
         options: [prod, dev, rollback]
-      skip_tests:
-        description: 'Skip tests (emergency deploy only)'
-        required: false
-        default: false
-        type: boolean
+
+permissions:
+  contents: read
 
 env:
-  NODE_VERSION: '18'
+  NODE_VERSION: '20'
   REGISTRY: ghcr.io
   IMAGE_PREFIX: ${{ github.repository }}
 
-# Only allow one deploy per environment at a time
+# One workflow run per ref and trigger at a time; jobs that touch the VPS also
+# share the `vps-deploy` group so a rollback never interleaves with a deploy.
 concurrency:
-  group: deploy-${{ github.ref }}-${{ inputs.environment || 'prod' }}
+  group: deploy-${{ github.ref }}-${{ github.event_name }}-${{ inputs.environment || 'auto' }}
   cancel-in-progress: false
 
 jobs:
+  # ── 0. What does this run do? ────────────────────────────────────────────────
+  # target: prod | sandbox | rollback | none (pull requests). A production
+  # target requires main; a non-production dispatch can never reach production
+  # jobs; a rollback run skips every build and deploy job.
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      target: ${{ steps.plan.outputs.target }}
+    steps:
+      - name: Resolve the target
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          INPUT_ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*"; exit 1; }
+          target=none
+          case "$EVENT" in
+            pull_request) target=none ;;
+            push)
+              case "$REF" in
+                refs/heads/main) target=prod ;;
+                refs/heads/develop) target=sandbox ;;
+                *) fail "unexpected ref $REF" ;;
+              esac
+              ;;
+            workflow_dispatch)
+              case "$INPUT_ENVIRONMENT" in
+                prod)
+                  [ "$REF" = "refs/heads/main" ] || fail "production deploys run from main only (ref: $REF)"
+                  target=prod
+                  ;;
+                dev)
+                  case "$REF" in
+                    refs/heads/main|refs/heads/develop) target=sandbox ;;
+                    *) fail "sandbox deploys run from main or develop (ref: $REF)" ;;
+                  esac
+                  ;;
+                rollback)
+                  [ "$REF" = "refs/heads/main" ] || fail "production rollback runs from main only (ref: $REF)"
+                  target=rollback
+                  ;;
+                *) fail "unknown environment input '$INPUT_ENVIRONMENT'" ;;
+              esac
+              ;;
+            *) fail "unsupported event $EVENT" ;;
+          esac
+          echo "target=$target" >> "$GITHUB_OUTPUT"
+          echo "target: $target"
+
   # ── 1. Secret & Dependency Scanning ─────────────────────────────────────────
   security:
     name: Security Scan
     runs-on: ubuntu-latest
+    needs: plan
+    if: ${{ needs.plan.outputs.target != 'rollback' }}
     permissions:
       contents: read
       security-events: write
@@ -53,20 +130,22 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
 
       - name: Audit spot-api
-        run: npm install --prefix spot-api --ignore-scripts && npm audit --prefix spot-api --audit-level=high
+        run: npm ci --prefix spot-api --ignore-scripts && npm audit --prefix spot-api --audit-level=high
 
       - name: Audit frontend
-        run: npm install --prefix lunes-dex-main --ignore-scripts && npm audit --prefix lunes-dex-main --audit-level=high
+        run: npm ci --prefix lunes-dex-main --ignore-scripts && npm audit --prefix lunes-dex-main --audit-level=high
 
+      # lunex-admin lives in its own repository and is not part of this checkout.
       - name: Audit admin
-        run: npm install --prefix lunex-admin --ignore-scripts && npm audit --prefix lunex-admin --audit-level=high
+        if: ${{ hashFiles('lunex-admin/package.json') != '' }}
+        run: npm ci --prefix lunex-admin --ignore-scripts && npm audit --prefix lunex-admin --audit-level=high
 
-  # ── 2. Type Check + Lint ─────────────────────────────────────────────────────
+  # ── 2. Type Check ────────────────────────────────────────────────────────────
   lint:
     name: Lint & Type Check
     runs-on: ubuntu-latest
-    needs: security
-    if: ${{ !inputs.skip_tests }}
+    needs: plan
+    if: ${{ needs.plan.outputs.target != 'rollback' }}
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -76,25 +155,26 @@ jobs:
 
       - name: Typecheck spot-api
         run: |
-          npm install --prefix spot-api
-          cd spot-api && npx tsc --noEmit
+          npm ci --prefix spot-api
+          cd spot-api && npx prisma generate && npx tsc --noEmit
 
       - name: Typecheck frontend
         run: |
-          npm install --prefix lunes-dex-main
+          npm ci --prefix lunes-dex-main
           cd lunes-dex-main && npx tsc --noEmit
 
       - name: Typecheck admin
+        if: ${{ hashFiles('lunex-admin/package.json') != '' }}
         run: |
-          npm install --prefix lunex-admin
-          cd lunex-admin && npx tsc --noEmit
+          npm ci --prefix lunex-admin
+          cd lunex-admin && npx prisma generate && npx tsc --noEmit
 
   # ── 3. Backend Tests ──────────────────────────────────────────────────────────
   test-api:
     name: Backend Tests
     runs-on: ubuntu-latest
-    needs: lint
-    if: ${{ !inputs.skip_tests }}
+    needs: plan
+    if: ${{ needs.plan.outputs.target != 'rollback' }}
 
     services:
       postgres:
@@ -128,13 +208,18 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
 
       - name: Install dependencies
-        run: npm install --prefix spot-api
+        run: npm ci --prefix spot-api
+
+      - name: Generate Prisma client
+        run: cd spot-api && npx prisma generate
 
       - name: Run Prisma migrations
         run: cd spot-api && npx prisma migrate deploy
         env:
           DATABASE_URL: postgresql://test:test@localhost:5432/lunex_test
 
+      # The e2e suite and the contracts run in ci.yml; `ci-gate` below makes
+      # this workflow wait for that run on the same commit.
       - name: Run tests
         run: cd spot-api && npm test -- --forceExit --testPathIgnorePatterns='e2e'
         env:
@@ -144,29 +229,183 @@ jobs:
           JWT_SECRET: test-secret-not-for-production
           RELAYER_SEED: //Alice
 
+  test-frontend:
+    name: Frontend Tests
+    runs-on: ubuntu-latest
+    needs: plan
+    if: ${{ needs.plan.outputs.target != 'rollback' }}
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install dependencies
+        run: npm ci --prefix lunes-dex-main
+
+      - name: Run tests
+        run: cd lunes-dex-main && npm run test:run
+
+  # ── 3b. Deploy tooling (static, no daemon) ───────────────────────────────────
+  # Runs the offline harness for the compose files, the nginx edge and the
+  # deploy wrapper (docker/tests). Needs only node, the docker CLI (for
+  # `docker compose config`) and jq.
+  infra-harness:
+    name: Infra Harness
+    runs-on: ubuntu-latest
+    needs: plan
+    if: ${{ needs.plan.outputs.target != 'rollback' }}
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Run the harness
+        run: node --test docker/tests/*.test.mjs
+
+  # ── 3c. The CI workflow (contracts, e2e, subquery, builds) for this commit ───
+  # Waits for ci.yml on the exact commit and requires it to conclude success.
+  # A cancelled, failed or missing run blocks the release.
+  ci-gate:
+    name: CI Gate
+    runs-on: ubuntu-latest
+    needs: plan
+    if: ${{ needs.plan.outputs.target == 'prod' || needs.plan.outputs.target == 'sandbox' }}
+    timeout-minutes: 130
+    permissions:
+      actions: read
+      contents: read
+
+    steps:
+      - name: Require a successful Lunex CI run for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          deadline=$((start + 7500))
+          while :; do
+            row=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" \
+                    --json databaseId,status,conclusion,event,createdAt --limit 30 \
+                  | jq -c '[.[] | select(.event == "push" or .event == "workflow_dispatch")] | sort_by(.createdAt) | last // empty')
+            now=$(date +%s)
+            if [ -z "$row" ]; then
+              if [ $((now - start)) -gt 600 ]; then
+                echo "::error::no Lunex CI run exists for $GITHUB_SHA; run the Lunex CI workflow on it first"
+                exit 1
+              fi
+            else
+              status=$(jq -r '.status' <<<"$row")
+              conclusion=$(jq -r '.conclusion // ""' <<<"$row")
+              echo "Lunex CI run $(jq -r '.databaseId' <<<"$row"): status=$status conclusion=$conclusion"
+              if [ "$status" = "completed" ]; then
+                if [ "$conclusion" = "success" ]; then exit 0; fi
+                echo "::error::Lunex CI did not succeed for $GITHUB_SHA (conclusion: $conclusion)"
+                exit 1
+              fi
+            fi
+            if [ "$now" -gt "$deadline" ]; then
+              echo "::error::timed out waiting for Lunex CI on $GITHUB_SHA"
+              exit 1
+            fi
+            sleep 30
+          done
+
   # ── 4. Build Docker Images ────────────────────────────────────────────────────
   build:
     name: Build & Push Images
     runs-on: ubuntu-latest
-    needs: [test-api]
-    if: |
-      github.event_name != 'pull_request' &&
-      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
+    needs: [plan, security, lint, test-api, test-frontend, infra-harness, ci-gate]
+    if: ${{ needs.plan.outputs.target == 'prod' || needs.plan.outputs.target == 'sandbox' }}
     permissions:
       contents: read
       packages: write
 
     outputs:
-      api_image: ${{ steps.meta-api.outputs.tags }}
-      frontend_image: ${{ steps.meta-frontend.outputs.tags }}
-      admin_image: ${{ steps.meta-admin.outputs.tags }}
       image_tag: ${{ steps.vars.outputs.sha_short }}
+      scan_images: ${{ steps.vars.outputs.scan_images }}
 
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Set short SHA
+
+      # The tag is the 7-character commit id: lunex-deploy checks the same
+      # commit out on the VPS before using any file from it.
+      - name: Image tag and image list
         id: vars
-        run: echo "sha_short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+        env:
+          TARGET: ${{ needs.plan.outputs.target }}
+        run: |
+          set -euo pipefail
+          echo "sha_short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fe=frontend
+          if [ "$TARGET" = "sandbox" ]; then fe=frontend-sandbox; fi
+          if [ -f lunex-admin/package.json ]; then
+            echo "scan_images=[\"api\",\"$fe\",\"admin\"]" >> "$GITHUB_OUTPUT"
+          else
+            echo "scan_images=[\"api\",\"$fe\"]" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Every REACT_APP_* build arg the Dockerfile declares is read from the
+      # repository variable PROD_<name> (main) or SANDBOX_<name> (develop).
+      # The step fails on a missing required one; the image build re-checks.
+      - name: Collect frontend build arguments
+        id: fe
+        env:
+          TARGET: ${{ needs.plan.outputs.target }}
+          VARS_JSON: ${{ toJSON(vars) }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$TARGET" = "prod" ]; then
+            prefix=PROD; network=mainnet; devmode=false; image=frontend
+          else
+            prefix=SANDBOX; network=testnet; devmode=true; image=frontend-sandbox
+          fi
+          out=$(mktemp)
+          {
+            echo "REACT_APP_NETWORK=$network"
+            echo "REACT_APP_DEV_MODE=$devmode"
+            echo "REACT_APP_VERSION=${COMMIT_SHA::7}"
+            echo "LUNEX_FRONTEND_STRICT_BUILD=true"
+          } > "$out"
+          while read -r name; do
+            case "$name" in REACT_APP_NETWORK|REACT_APP_DEV_MODE|REACT_APP_VERSION) continue ;; esac
+            value=$(jq -r --arg k "${prefix}_${name}" '.[$k] // ""' <<<"$VARS_JSON")
+            [ -n "$value" ] || continue
+            if ! [[ "$value" =~ ^[A-Za-z0-9._:/@,+=-]+$ ]]; then
+              echo "::error::variable ${prefix}_${name} has characters that are not allowed in a build argument"
+              exit 1
+            fi
+            echo "${name}=${value}" >> "$out"
+          done < <(sed -n 's/^ARG \(REACT_APP_[A-Z0-9_]*\)=.*/\1/p' docker/Dockerfile.frontend)
+          # Derived values the application reads under two names.
+          if ! grep -q '^REACT_APP_API_URL=' "$out" && grep -q '^REACT_APP_SPOT_API_URL=' "$out"; then
+            echo "REACT_APP_API_URL=$(sed -n 's/^REACT_APP_SPOT_API_URL=//p' "$out")" >> "$out"
+          fi
+          if ! grep -q '^REACT_APP_LUNES_GENESIS_HASH=' "$out" && grep -q '^REACT_APP_GENESIS_HASH=' "$out"; then
+            echo "REACT_APP_LUNES_GENESIS_HASH=$(sed -n 's/^REACT_APP_GENESIS_HASH=//p' "$out")" >> "$out"
+          fi
+          required="REACT_APP_SPOT_API_URL REACT_APP_GENESIS_HASH REACT_APP_SIGNING_DOMAIN REACT_APP_FACTORY_CONTRACT REACT_APP_ROUTER_CONTRACT REACT_APP_WNATIVE_CONTRACT"
+          for m in STAKING SPOT LISTING MARGIN ASYMMETRIC GOVERNANCE REWARDS AFFILIATES COPYTRADE AGENTS FAUCET; do
+            required="$required REACT_APP_ENABLE_$m"
+          done
+          missing=""
+          for r in $required; do
+            grep -q "^${r}=" "$out" || missing="$missing ${prefix}_${r}"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::missing repository variables:$missing"
+            exit 1
+          fi
+          {
+            echo "image=$image"
+            echo "args<<LUNEX_BUILD_ARGS_EOF"
+            cat "$out"
+            echo "LUNEX_BUILD_ARGS_EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
@@ -186,7 +425,7 @@ jobs:
           tags: |
             type=ref,event=branch
             type=sha,prefix=,format=short
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=latest,enable=${{ needs.plan.outputs.target == 'prod' }}
 
       - name: Build & push API image
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
@@ -201,16 +440,16 @@ jobs:
           provenance: true
           sbom: true
 
-      # ── Frontend ──
+      # ── Frontend (production bundle on main, sandbox bundle on develop) ──
       - name: Docker metadata (Frontend)
         id: meta-frontend
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/frontend
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ steps.fe.outputs.image }}
           tags: |
             type=ref,event=branch
             type=sha,prefix=,format=short
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=latest,enable=${{ needs.plan.outputs.target == 'prod' }}
 
       - name: Build & push Frontend image
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
@@ -220,26 +459,26 @@ jobs:
           push: true
           tags: ${{ steps.meta-frontend.outputs.tags }}
           labels: ${{ steps.meta-frontend.outputs.labels }}
-          build-args: |
-            REACT_APP_NETWORK=${{ github.ref == 'refs/heads/main' && 'mainnet' || 'testnet' }}
-            REACT_APP_DEV_MODE=${{ github.ref == 'refs/heads/main' && 'false' || 'true' }}
+          build-args: ${{ steps.fe.outputs.args }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: true
           sbom: true
 
-      # ── Admin ──
+      # ── Admin (built only when the admin sources are present in the checkout) ──
       - name: Docker metadata (Admin)
         id: meta-admin
+        if: ${{ hashFiles('lunex-admin/package.json') != '' }}
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/admin
           tags: |
             type=ref,event=branch
             type=sha,prefix=,format=short
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=latest,enable=${{ needs.plan.outputs.target == 'prod' }}
 
       - name: Build & push Admin image
+        if: ${{ hashFiles('lunex-admin/package.json') != '' }}
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
         with:
           context: ./lunex-admin
@@ -252,22 +491,23 @@ jobs:
           provenance: true
           sbom: true
 
-  # ── 5. Container Security Scan (Trivy) ───────────────────────────────────────
+  # ── 5. Container Security Scan (Trivy) — blocking ─────────────────────────────
+  # The SARIF report goes to the Security tab; the second scan fails the job on
+  # any fixable HIGH or CRITICAL finding, which blocks every deploy job.
   scan-images:
     name: Container Vulnerability Scan
     runs-on: ubuntu-latest
-    needs: build
-    if: |
-      github.event_name != 'pull_request' &&
-      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')
+    needs: [plan, build]
+    if: ${{ needs.plan.outputs.target == 'prod' || needs.plan.outputs.target == 'sandbox' }}
     permissions:
       contents: read
       security-events: write
       packages: read
 
     strategy:
+      fail-fast: false
       matrix:
-        image: [api, frontend, admin]
+        image: ${{ fromJSON(needs.build.outputs.scan_images) }}
 
     steps:
       - name: Login to GHCR
@@ -277,35 +517,49 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Scan ${{ matrix.image }} with Trivy
+      - name: Report ${{ matrix.image }} to GitHub Security
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.image }}:${{ needs.build.outputs.image_tag }}
           format: 'sarif'
           output: 'trivy-${{ matrix.image }}.sarif'
           severity: 'CRITICAL,HIGH'
-          exit-code: '0'  # Report only, don't fail (non-zero to block: '1')
+          limit-severities-for-sarif: true
+          exit-code: '0'
 
       - name: Upload Trivy results to GitHub Security
+        if: ${{ always() }}
         uses: github/codeql-action/upload-sarif@9418214df1f2c4b8128c770156c409013b07d6b9 # v3.39.3
         with:
           sarif_file: 'trivy-${{ matrix.image }}.sarif'
           category: 'trivy-${{ matrix.image }}'
 
-  # ── 6. Deploy to Dev ─────────────────────────────────────────────────────────
-  deploy-dev:
-    name: Deploy → Dev
+      - name: Block on fixable HIGH and CRITICAL vulnerabilities in ${{ matrix.image }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_PREFIX }}/${{ matrix.image }}:${{ needs.build.outputs.image_tag }}
+          format: 'table'
+          severity: 'CRITICAL,HIGH'
+          ignore-unfixed: true
+          exit-code: '1'
+
+  # ── 6. Deploy to Sandbox ─────────────────────────────────────────────────────
+  deploy-sandbox:
+    name: Deploy → Sandbox
     runs-on: ubuntu-latest
-    needs: [build, scan-images]
-    if: |
-      github.ref == 'refs/heads/develop' ||
-      (github.event_name == 'workflow_dispatch' && inputs.environment == 'dev')
+    needs: [plan, build, scan-images]
+    if: ${{ needs.plan.outputs.target == 'sandbox' }}
+    timeout-minutes: 40
+    concurrency:
+      group: vps-deploy
+      cancel-in-progress: false
     environment:
       name: sandbox
       url: https://lunex-sandbox.lunes.io
 
     steps:
       - name: Deploy Sandbox to VPS
+        id: deploy
         uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
         # IN-08: the CI key is a dedicated user whose authorized_keys entry
         # forces /usr/local/bin/lunex-deploy-ssh → sudo lunex-deploy (fixed
@@ -314,72 +568,166 @@ jobs:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_CI_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
-          timeout: 120s
+          timeout: 30s
+          command_timeout: 30m
+          script_stop: true
           script: lunex-deploy sandbox ${{ needs.build.outputs.image_tag }}
+
+      - name: Verify sandbox
+        id: verify
+        env:
+          BASE_URL: https://lunex-sandbox.lunes.io
+        run: |
+          set -euo pipefail
+          body=$(mktemp)
+          ok=0
+          for i in $(seq 1 18); do
+            code=$(curl -sS -o "$body" -w '%{http_code}' --max-time 10 --max-redirs 0 "$BASE_URL/health" || true)
+            if [ "$code" = "200" ] && jq -e '.status == "ok" and .db == "connected" and .redis == "connected"' "$body" >/dev/null; then ok=1; break; fi
+            echo "attempt $i: /health returned HTTP ${code:-none}"
+            sleep 10
+          done
+          [ "$ok" = "1" ] || { echo "::error::/health never reported status ok"; exit 1; }
+          code=$(curl -sS -o "$body" -w '%{http_code}' --max-time 15 --max-redirs 0 "$BASE_URL/api/v1/pairs" || true)
+          if [ "$code" != "200" ] || ! jq -e 'type == "array" or type == "object"' "$body" >/dev/null; then
+            echo "::error::/api/v1/pairs did not return JSON (HTTP ${code:-none})"; exit 1
+          fi
+          code=$(curl -sS -o "$body" -w '%{http_code}' --max-time 15 --max-redirs 0 "$BASE_URL/" || true)
+          if [ "$code" != "200" ] || ! grep -q '<div id="root"' "$body"; then
+            echo "::error::the web app did not return its HTML shell (HTTP ${code:-none})"; exit 1
+          fi
+          echo "sandbox verified: health, API read and web app"
 
   # ── 7. Deploy to Production ───────────────────────────────────────────────────
   deploy-prod:
     name: Deploy → Production
     runs-on: ubuntu-latest
-    needs: [build, scan-images]
-    if: |
-      github.ref == 'refs/heads/main' &&
-      github.event_name != 'pull_request'
+    needs: [plan, build, scan-images]
+    if: ${{ needs.plan.outputs.target == 'prod' }}
+    timeout-minutes: 40
+    concurrency:
+      group: vps-deploy
+      cancel-in-progress: false
     environment:
       name: production
       url: https://lunex.lunes.io
 
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Deploy to Production VPS
+        id: deploy
         uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
         # IN-08: the CI key is a dedicated user whose authorized_keys entry
         # forces /usr/local/bin/lunex-deploy-ssh → sudo lunex-deploy (fixed
         # compose files, validated tag). No shell, no docker group, no sudo docker.
+        # The wrapper backs up, migrates, health-checks inside the compose
+        # network and rolls back to its recorded known-good tag on failure.
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_CI_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
-          timeout: 180s
+          timeout: 30s
+          command_timeout: 30m
+          script_stop: true
           script: lunex-deploy prod ${{ needs.build.outputs.image_tag }}
 
-      - name: Verify production health
+      # The path users take: public DNS, TLS, nginx. JSON body checked, no
+      # redirect followed; failure triggers the rollback step below.
+      - name: Verify production
+        id: verify
+        env:
+          BASE_URL: https://lunex.lunes.io
         run: |
-          sleep 15
-          response=$(curl -sf --max-time 10 https://lunex.lunes.io/health || echo "FAILED")
-          if [[ "$response" == "FAILED" ]]; then
-            echo "❌ Post-deploy health check failed!"
-            exit 1
+          set -euo pipefail
+          body=$(mktemp)
+          ok=0
+          for i in $(seq 1 18); do
+            code=$(curl -sS -o "$body" -w '%{http_code}' --max-time 10 --max-redirs 0 "$BASE_URL/health" || true)
+            if [ "$code" = "200" ] && jq -e '.status == "ok" and .db == "connected" and .redis == "connected"' "$body" >/dev/null; then ok=1; break; fi
+            echo "attempt $i: /health returned HTTP ${code:-none}"
+            sleep 10
+          done
+          [ "$ok" = "1" ] || { echo "::error::/health never reported status ok"; exit 1; }
+          code=$(curl -sS -o "$body" -w '%{http_code}' --max-time 15 --max-redirs 0 "$BASE_URL/api/v1/pairs" || true)
+          if [ "$code" != "200" ] || ! jq -e 'type == "array" or type == "object"' "$body" >/dev/null; then
+            echo "::error::/api/v1/pairs did not return JSON (HTTP ${code:-none})"; exit 1
           fi
-          echo "✅ Production is live: $response"
+          code=$(curl -sS -o "$body" -w '%{http_code}' --max-time 15 --max-redirs 0 "$BASE_URL/" || true)
+          if [ "$code" != "200" ] || ! grep -q '<div id="root"' "$body"; then
+            echo "::error::the web app did not return its HTML shell (HTTP ${code:-none})"; exit 1
+          fi
+          echo "production verified: health, API read and web app"
+
+      # Only when the wrapper reported success but the public check failed.
+      # (When the wrapper itself fails it has already rolled back.)
+      - name: Roll back the release that failed verification
+        id: rollback
+        if: ${{ always() && steps.deploy.outcome == 'success' && steps.verify.outcome == 'failure' }}
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_CI_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          timeout: 30s
+          command_timeout: 30m
+          script_stop: true
+          script: lunex-deploy rollback
 
       - name: Notify deployment
-        if: always()
+        if: ${{ always() }}
         uses: slackapi/slack-github-action@fcfb566f8b0aab22203f066d80ca1d7e4b5d05b3 # v1.27.1
         with:
           payload: |
             {
-              "text": "${{ job.status == 'success' && '✅' || '❌' }} Lunex DEX *${{ job.status }}* deployed to production\n*Commit:* ${{ github.sha }}\n*Author:* ${{ github.actor }}\n*Message:* ${{ github.event.head_commit.message }}"
+              "text": ${{ toJSON(format('{0} Lunex DEX production deploy: {1} (rollback: {2}) | commit {3} | by {4}', job.status == 'success' && 'OK' || 'FAILED', job.status, steps.rollback.outcome || 'not needed', github.sha, github.actor)) }}
             }
         env:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
         continue-on-error: true
 
   # ── 8. Rollback (manual trigger only) ────────────────────────────────────────
+  # Runs alone: every other job is skipped when the target is `rollback`, so
+  # nothing in the same run can deploy the release that is being left.
   rollback:
     name: Rollback Production
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' && inputs.environment == 'rollback'
+    needs: plan
+    if: ${{ needs.plan.outputs.target == 'rollback' }}
+    timeout-minutes: 40
+    concurrency:
+      group: vps-deploy
+      cancel-in-progress: false
     environment: production
 
     steps:
-      - name: Rollback to previous image
+      - name: Rollback to the previous known-good release
         uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
-        # IN-08: the CI key is a dedicated user whose authorized_keys entry
-        # forces /usr/local/bin/lunex-deploy-ssh → sudo lunex-deploy (fixed
-        # compose files, validated tag). No shell, no docker group, no sudo docker.
+        # IN-08: forced command, see the deploy jobs. The wrapper only returns to
+        # the tag it recorded as previous known-good and refuses when it has none.
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_CI_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
+          timeout: 30s
+          command_timeout: 30m
+          script_stop: true
           script: lunex-deploy rollback
+
+      - name: Verify production
+        env:
+          BASE_URL: https://lunex.lunes.io
+        run: |
+          set -euo pipefail
+          body=$(mktemp)
+          ok=0
+          for i in $(seq 1 18); do
+            code=$(curl -sS -o "$body" -w '%{http_code}' --max-time 10 --max-redirs 0 "$BASE_URL/health" || true)
+            if [ "$code" = "200" ] && jq -e '.status == "ok" and .db == "connected" and .redis == "connected"' "$body" >/dev/null; then ok=1; break; fi
+            echo "attempt $i: /health returned HTTP ${code:-none}"
+            sleep 10
+          done
+          [ "$ok" = "1" ] || { echo "::error::/health never reported status ok after the rollback"; exit 1; }
+          code=$(curl -sS -o "$body" -w '%{http_code}' --max-time 15 --max-redirs 0 "$BASE_URL/" || true)
+          if [ "$code" != "200" ] || ! grep -q '<div id="root"' "$body"; then
+            echo "::error::the web app did not return its HTML shell after the rollback (HTTP ${code:-none})"; exit 1
+          fi
+          echo "production verified after rollback"

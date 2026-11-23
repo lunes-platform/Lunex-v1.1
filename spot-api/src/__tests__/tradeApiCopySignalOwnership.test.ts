@@ -74,6 +74,8 @@ jest.mock('../db', () => ({
       }),
       update: jest.fn().mockResolvedValue({}),
     },
+    // Daily trade limit: orders the agent placed in the last 24 hours.
+    order: { count: jest.fn().mockResolvedValue(0) },
   },
 }));
 

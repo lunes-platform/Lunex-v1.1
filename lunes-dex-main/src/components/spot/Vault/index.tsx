@@ -19,6 +19,7 @@ import {
 import { useSpotBalances } from '../OrderForm/useSpotBalances'
 import { useSettlementMode } from './useSettlementMode'
 import { notifyVaultChanged } from './vaultEvents'
+import { maxSpendableNative } from 'utils/gasReserve'
 import {
   fromUnits,
   planVaultSteps,
@@ -29,9 +30,6 @@ import {
   type VaultMode,
   type VaultStep
 } from './vaultMath'
-
-/** Native LUNES left in the wallet on "Max" so the deposit can pay gas. */
-const NATIVE_GAS_RESERVE = '0.1'
 
 const Wrap = styled.div`
   border-top: 1px solid ${T.line};
@@ -180,10 +178,9 @@ const VaultPanel: React.FC = () => {
       : walletUnits === null || !asset
         ? null
         : asset.isNative
-          ? (() => {
-              const left = walletUnits - toUnits(NATIVE_GAS_RESERVE, asset.decimals)
-              return left > 0n ? left : 0n
-            })()
+          ? // Native LUNES left in the wallet so the deposit can pay its fee
+            // (shared reserve: utils/gasReserve).
+            BigInt(maxSpendableNative(walletUnits.toString()))
           : walletUnits
 
   let units = 0n

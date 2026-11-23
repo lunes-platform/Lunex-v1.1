@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react'
 import styled from 'styled-components'
 import { C, EASE_OUT, Page, grotesk, tabular } from '../../components/ui/kit'
 import { fadeIn } from '../../styles/motion'
+import { isModeEnabled } from '../../config/featureFlags'
 
 type DocSection = {
   k: string
@@ -12,7 +13,7 @@ type DocSection = {
   rows?: [string, string][]
 }
 
-const DOCS: DocSection[] = [
+const ALL_DOCS: DocSection[] = [
   {
     k: 'start',
     label: 'Getting started',
@@ -52,8 +53,8 @@ const DOCS: DocSection[] = [
     kicker: 'Earn',
     title: 'Staking LUNES',
     paras: [
-      'Stake LUNES to earn staking rewards and voting power for governance. Rewards accrue every block and the staking contract sets the lock period.',
-      'Rewards are multiplied by your tier — up to 3× at Platinum. Claim them at any time from the Rewards page without unstaking.'
+      'Stake LUNES for a chosen lock period. Rewards accrue every block from the staking contract and are paid only from the funded rewards pool; no rate is promised.',
+      'The contract applies a stake-size multiplier to its reward rate (x1.1 from 10k, x1.2 from 50k, x1.3 from 200k LUNES) and only to that rate. An active stake makes an account eligible to vote in governance: one vote per eligible account, whatever the amount staked. Unstaking before the lock ends costs a penalty on the principal.'
     ]
   },
   {
@@ -93,6 +94,13 @@ const DOCS: DocSection[] = [
     ]
   }
 ]
+
+// Sections of a mode switched off by the operator are not documented.
+const DOCS: DocSection[] = ALL_DOCS.filter(
+  d =>
+    (d.k !== 'staking' || isModeEnabled('STAKING')) &&
+    (d.k !== 'spot' || isModeEnabled('SPOT'))
+)
 
 const readHash = () => {
   const h = window.location.hash.replace('#', '')

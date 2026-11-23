@@ -1,5 +1,5 @@
 # ── Stage 1: Build ──
-FROM node:20-alpine AS builder
+FROM node:20.18.1-alpine AS builder
 WORKDIR /app
 RUN apk add --no-cache openssl
 COPY package*.json ./
@@ -8,8 +8,34 @@ COPY . .
 RUN npx prisma generate
 RUN npm run build
 
+# Build-time contract with the runtime: every ABI file the code loads, the
+# contract bundle served by the API, and the compiled entry points that other
+# services run from this image, must exist. A missing or unparsable file fails
+# the build instead of surfacing as a disabled feature in production. Keep
+# REQUIRED_ABIS in sync with the loaders in src (docker/tests/infra.test.mjs
+# derives the list from the source). The files come from
+# `npm run contracts:metadata:sync` (spot-api/abis).
+ARG REQUIRED_ABIS="AsymmetricPair.json CopyVault.json Factory.json LiquidityLock.json ListingManager.json Pair.json Router.json SpotSettlement.json Staking.json WNative.json"
+# Bundles are JSON with a non-empty source.wasm.
+ARG REQUIRED_BUNDLES="AsymmetricPair.contract"
+ARG REQUIRED_DIST="dist/workers/listing-relayer.js"
+RUN set -eu; \
+    for f in $REQUIRED_ABIS; do \
+      [ -s "abis/$f" ] || { echo "build check: required ABI abis/$f is missing or empty" >&2; exit 1; }; \
+      node -e 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))' "abis/$f" \
+        || { echo "build check: abis/$f is not valid JSON" >&2; exit 1; }; \
+    done; \
+    for f in $REQUIRED_BUNDLES; do \
+      [ -s "abis/$f" ] || { echo "build check: required bundle abis/$f is missing or empty" >&2; exit 1; }; \
+      node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); const w=b&&b.source&&b.source.wasm; if(typeof w!=="string"||w.length===0)process.exit(1)' "abis/$f" \
+        || { echo "build check: abis/$f is not valid JSON with a non-empty source.wasm" >&2; exit 1; }; \
+    done; \
+    for f in $REQUIRED_DIST; do \
+      [ -s "$f" ] || { echo "build check: required build output $f is missing" >&2; exit 1; }; \
+    done
+
 # ── Stage 2: Production ──
-FROM node:20-alpine AS runner
+FROM node:20.18.1-alpine AS runner
 WORKDIR /app
 ENV NODE_ENV=production
 
@@ -29,7 +55,9 @@ RUN mkdir -p /app/public/tokens /app/uploads /app/.state && chown -R lunex:lunex
 USER lunex
 EXPOSE 4000 4001
 
+# Probe the internal listener when INTERNAL_HTTP_PORT is set (the public port
+# redirects plain HTTP in production); otherwise the public port.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s \
-  CMD wget --no-verbose --tries=1 --spider http://localhost:4000/health || exit 1
+  CMD wget --no-verbose --tries=1 --spider "http://localhost:${INTERNAL_HTTP_PORT:-${PORT:-4000}}/health" || exit 1
 
 CMD ["sh", "-c", "npx prisma migrate deploy && node dist/index.js"]

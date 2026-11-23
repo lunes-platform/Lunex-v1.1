@@ -1,6 +1,6 @@
 import request from 'supertest';
 import app from './testApp';
-import { buildSignedBody, buildSignedQuery } from './authTestUtils';
+import { buildSignedReadHeaders } from './authTestUtils';
 import { asymmetricService } from '../../services/asymmetricService';
 import { rebalancerService } from '../../services/rebalancerService';
 
@@ -138,7 +138,8 @@ describe('Asymmetric API E2E', () => {
 
     const res = await request(app)
       .get('/api/v1/asymmetric/strategies/strategy-1')
-      .query(buildSignedQuery('userAddress', '5Fuser123'));
+      .query({ userAddress: '5Fuser123' })
+      .set(buildSignedReadHeaders());
 
     expect(res.status).toBe(200);
     expect(res.body).toHaveProperty('id', 'strategy-1');
@@ -193,7 +194,8 @@ describe('Asymmetric API E2E', () => {
   it('returns 400 on invalid signed query payload', async () => {
     const res = await request(app)
       .get('/api/v1/asymmetric/strategies/strategy-1')
-      .query(buildSignedBody({ userAddress: '' }));
+      .query({ userAddress: '' })
+      .set(buildSignedReadHeaders());
 
     expect(res.status).toBe(400);
     expect(res.body).toHaveProperty('error', 'Validation failed');

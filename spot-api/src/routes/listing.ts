@@ -1,5 +1,5 @@
 import { NextFunction, Router, Request, Response } from 'express';
-import { ListingTier, ListingStatus } from '@prisma/client';
+import { ListingTier, ListingStatus, Prisma } from '@prisma/client';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
@@ -26,14 +26,18 @@ import { requireAdmin } from '../middleware/adminGuard';
 import {
   getSignedAuthInput,
   verifyWalletActionSignature,
-  verifyWalletReadSignature,
 } from '../middleware/auth';
+import { ApiError } from '../middleware/errors';
 import {
   readAuthSchema,
   verifyWalletReadAccess,
 } from '../middleware/readSession';
 import { z } from 'zod';
-import { optionalHttpsUrl } from '../utils/validation';
+import {
+  optionalHttpsUrl,
+  ss58Address,
+  toCanonicalAddress,
+} from '../utils/validation';
 
 const router = Router();
 
@@ -143,16 +147,79 @@ const SignedActionSchema = z.object({
   signature: z.string().min(8),
 });
 
+// Fields covered by the wallet signature are validated but never
+// transformed: the signed message is rebuilt from the exact values the
+// client sent. Accounts are canonicalized only for the service input.
+const signedAccount = z
+  .string()
+  .min(1)
+  .max(128)
+  .refine((value) => toCanonicalAddress(value) !== null, {
+    message: 'Invalid account address',
+  });
+
+/** Plain decimal text; JavaScript prints small JSON numbers as `1e-7`. */
+const amountText = (value: string | number) =>
+  typeof value === 'number' && Number.isFinite(value)
+    ? new Prisma.Decimal(value).toFixed()
+    : String(value);
+
+// Human-unit amount: plain positive decimal, no exponent, at most 18 integer
+// digits and 24 fractional digits (the widest tokenDecimals accepted below —
+// the UI posts raw / 10^decimals after the on-chain payment). Never refuse a
+// value past that point: the listing is already paid and locked on-chain, and
+// a permanent 400 would leave it unregistered (the stored amount is only an
+// informational mirror of the chain event).
+const signedAmount = z.union([z.string(), z.number()]).refine(
+  (value) => {
+    const text = amountText(value);
+    return /^\d{1,18}(\.\d{1,24})?$/.test(text) && /[1-9]/.test(text);
+  },
+  { message: 'Must be a positive decimal amount' },
+);
+
+/**
+ * Value persisted in Decimal(36,18): fractional digits past the 18th are
+ * dropped (never rounded up, which could carry into a 19th integer digit).
+ */
+const storedAmount = (value: string | number) => {
+  const [whole, fraction = ''] = amountText(value).split('.');
+  const kept = fraction.slice(0, 18);
+  return kept ? `${whole}.${kept}` : whole;
+};
+
+// onChainListingId / onChainLockId are Int (int4) columns.
+const INT4_MAX = 2_147_483_647;
+
+const canonicalAccount = (address: string) =>
+  toCanonicalAddress(address) ?? address;
+
+/**
+ * Response body with every Prisma.Decimal as plain digits. Decimal#toJSON is
+ * toString(), which switches to exponent notation from 1e21 — a raw u128
+ * lpAmount would leave the API as `3.4e+38`.
+ */
+function plainDecimals(value: unknown): unknown {
+  if (Prisma.Decimal.isDecimal(value)) return value.toFixed();
+  if (Array.isArray(value)) return value.map(plainDecimals);
+  if (value && typeof value === 'object' && !(value instanceof Date)) {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, entry]) => [key, plainDecimals(entry)]),
+    );
+  }
+  return value;
+}
+
 const CreateListingSchema = z
   .object({
-    ownerAddress: z.string().min(8).max(128),
-    tokenAddress: z.string().min(3).max(128),
+    ownerAddress: signedAccount,
+    tokenAddress: signedAccount,
     tokenName: z.string().min(1).max(120),
     tokenSymbol: z.string().min(1).max(32),
-    tokenDecimals: z.coerce.number().optional(),
+    tokenDecimals: z.coerce.number().int().min(0).max(24).optional(),
     tier: z.enum(['BASIC', 'VERIFIED', 'FEATURED']),
-    lunesLiquidity: z.union([z.string(), z.number()]),
-    tokenLiquidity: z.union([z.string(), z.number()]),
+    lunesLiquidity: signedAmount,
+    tokenLiquidity: signedAmount,
     description: z.string().max(2000).optional(),
     website: optionalHttpsUrl,
     // On-chain list_token result (fee paid + LP lock). Optional for
@@ -162,14 +229,14 @@ const CreateListingSchema = z
       .string()
       .regex(/^0x[0-9a-fA-F]{64}$/)
       .optional(),
-    pairAddress: z.string().min(40).max(64).optional(),
-    lpTokenAddress: z.string().min(40).max(64).optional(),
+    pairAddress: signedAccount.optional(),
+    lpTokenAddress: signedAccount.optional(),
+    // Raw on-chain LP base units (u128).
     lpAmount: z
       .string()
-      .regex(/^\d+(\.\d+)?$/)
-      .max(80)
+      .regex(/^\d{1,39}$/)
       .optional(),
-    onChainListingId: z.coerce.number().int().min(0).optional(),
+    onChainListingId: z.coerce.number().int().min(0).max(INT4_MAX).optional(),
   })
   .merge(SignedActionSchema);
 
@@ -192,12 +259,16 @@ const SignedOwnerReadSchema = SignedActionSchema.extend({
 });
 
 const ActivateListingSchema = z.object({
-  onChainListingId: z.coerce.number().int().nonnegative(),
-  onChainLockId: z.coerce.number().int().nonnegative(),
-  pairAddress: z.string().min(8).max(128),
-  lpTokenAddress: z.string().min(8).max(128),
-  lpAmount: z.union([z.string(), z.number()]).transform(String),
-  txHash: z.string().min(8).max(128),
+  onChainListingId: z.coerce.number().int().nonnegative().max(INT4_MAX),
+  onChainLockId: z.coerce.number().int().nonnegative().max(INT4_MAX),
+  pairAddress: ss58Address,
+  lpTokenAddress: ss58Address,
+  // Raw on-chain LP base units (u128). A JSON number is only accepted while
+  // it is still exact; beyond 2^53 it has already lost precision.
+  lpAmount: z
+    .union([z.string().regex(/^\d{1,39}$/), z.number().int().positive().safe()])
+    .transform(String),
+  txHash: z.string().regex(/^0x[0-9a-fA-F]{64}$/),
 });
 
 const FinalizeWithdrawSchema = z.object({
@@ -249,7 +320,7 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
     const { tier, status, limit, offset } = query.data;
 
     const listings = await getListings({ tier, status, limit, offset });
-    res.json({ listings, limit, offset });
+    res.json({ listings: plainDecimals(listings), limit, offset });
   } catch (err) {
     next(err);
   }
@@ -260,9 +331,11 @@ router.get(
   '/token/:tokenAddress',
   async (req: Request, res: Response, next: NextFunction) => {
     try {
+      // Raw parameter: the service matches every encoding of the account,
+      // plus the string as received (legacy rows stored in another form).
       const listing = await getListingByToken(req.params.tokenAddress);
       if (!listing) return res.status(404).json({ error: 'Token not listed' });
-      res.json(listing);
+      res.json(plainDecimals(listing));
     } catch (err) {
       next(err);
     }
@@ -294,7 +367,7 @@ router.get(
       if (!auth.ok) return res.status(401).json({ error: auth.error });
 
       const listings = await getOwnerListings(req.params.address);
-      res.json({ listings });
+      res.json({ listings: plainDecimals(listings) });
     } catch (err) {
       next(err);
     }
@@ -306,7 +379,7 @@ router.get('/:id', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const listing = await getListingById(req.params.id);
     if (!listing) return res.status(404).json({ error: 'Listing not found' });
-    res.json(listing);
+    res.json(plainDecimals(listing));
   } catch (err) {
     next(err);
   }
@@ -371,19 +444,33 @@ router.post(
 
       const listing = await createListing({
         ...rest,
+        ownerAddress: canonicalAccount(rest.ownerAddress),
+        tokenAddress: canonicalAccount(rest.tokenAddress),
+        lunesLiquidity: storedAmount(rest.lunesLiquidity),
+        tokenLiquidity: storedAmount(rest.tokenLiquidity),
         tier: tierKey,
         logoURI,
       } as CreateListingInput);
 
       res.status(201).json({
         message: 'Listing created — pending on-chain confirmation',
-        listing,
+        listing: plainDecimals(listing),
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : '';
       removePersistedLogo(logoURI);
       if (msg.includes('already listed') || msg.includes('Insufficient')) {
         return res.status(400).json({ error: msg });
+      }
+      // Concurrent duplicate: lost the race on the tokenAddress unique index.
+      if (
+        err instanceof Prisma.PrismaClientKnownRequestError &&
+        err.code === 'P2002'
+      ) {
+        return res.status(409).json({
+          error: 'Token is already listed',
+          code: 'LISTING_ALREADY_EXISTS',
+        });
       }
       next(err);
     }
@@ -408,13 +495,17 @@ router.post(
         ...parsed.data,
       };
       const listing = await activateListing(req.params.id, input);
-      res.json({ message: 'Listing activated', listing });
+      res.json({
+        message: 'Listing activated',
+        listing: plainDecimals(listing),
+      });
     } catch (err: unknown) {
+      // Proof verification not configured (503): a deployment fault.
+      if (err instanceof ApiError) return next(err);
       const msg = err instanceof Error ? err.message : '';
       if (
         msg.includes('On-chain listing proof') ||
         msg.includes('Finalized') ||
-        msg.includes('requires SUBQUERY') ||
         msg.includes('must be PENDING') ||
         msg.includes('must be a') ||
         msg.includes('Listing not found')
@@ -434,8 +525,20 @@ router.post(
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const listing = await rejectListing(req.params.id);
-      res.json({ message: 'Listing rejected', listing });
-    } catch (err) {
+      res.json({
+        message: 'Listing rejected',
+        listing: plainDecimals(listing),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'Listing not found') {
+        return res.status(404).json({ error: msg, code: 'LISTING_NOT_FOUND' });
+      }
+      if (msg.includes('must be PENDING')) {
+        return res
+          .status(409)
+          .json({ error: msg, code: 'LISTING_NOT_PENDING' });
+      }
       next(err);
     }
   },
@@ -451,7 +554,14 @@ router.post(
         .number()
         .int()
         .nonnegative()
-        .parse(req.params.onChainLockId);
+        .max(INT4_MAX)
+        .safeParse(req.params.onChainLockId);
+      if (!onChainLockId.success) {
+        return res.status(400).json({
+          error: 'Validation failed',
+          details: onChainLockId.error.issues,
+        });
+      }
       const parsed = FinalizeWithdrawSchema.safeParse(req.body);
       if (!parsed.success) {
         return res
@@ -460,19 +570,22 @@ router.post(
       }
 
       const lock = await finalizeWithdrawLockByOnChainId(
-        onChainLockId,
+        onChainLockId.data,
         parsed.data.ownerAddress,
         parsed.data.txHash,
       );
-      res.json({ message: 'Lock withdrawal finalized', lock });
+      res.json({
+        message: 'Lock withdrawal finalized',
+        lock: plainDecimals(lock),
+      });
     } catch (err: unknown) {
+      if (err instanceof ApiError) return next(err);
       const msg = err instanceof Error ? err.message : '';
       if (
         msg.includes('Lock not found') ||
         msg.includes('Not the lock owner') ||
         msg.includes('Already withdrawn') ||
-        msg.includes('Finalized') ||
-        msg.includes('requires SUBQUERY')
+        msg.includes('Finalized')
       ) {
         return res.status(400).json({ error: msg });
       }
@@ -512,16 +625,19 @@ router.post(
         parsed.data.ownerAddress,
         parsed.data.txHash,
       );
-      res.json({ message: 'Lock withdrawn', lock });
+      res.json({ message: 'Lock withdrawn', lock: plainDecimals(lock) });
     } catch (err: unknown) {
+      if (err instanceof ApiError) return next(err);
       const msg = err instanceof Error ? err.message : '';
+      if (msg === 'Lock not found') {
+        return res.status(404).json({ error: msg, code: 'LOCK_NOT_FOUND' });
+      }
       if (
         msg.includes('Not the lock owner') ||
         msg.includes('Already withdrawn') ||
         msg.includes('expires') ||
         msg.includes('txHash is required') ||
-        msg.includes('Finalized') ||
-        msg.includes('requires SUBQUERY')
+        msg.includes('Finalized')
       ) {
         return res.status(400).json({ error: msg });
       }
