@@ -1,0 +1,8 @@
+#!/bin/sh
+echo "psql $*" >> "$FAKE/log"
+[ -f "$FAKE/psql_fail" ] && { echo "psql: error: connection refused" >&2; exit 1; }
+case "$*" in
+  *"CREATE DATABASE"*) [ -f "$FAKE/db_exists" ] && { echo 'ERROR: database already exists' >&2; exit 1; } ;;
+  *"SELECT count(*)"*) [ -f "$FAKE/missing_table" ] && { echo 'ERROR: relation does not exist' >&2; exit 1; }; echo 42 ;;
+esac
+exit 0

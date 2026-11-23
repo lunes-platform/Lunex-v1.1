@@ -21,6 +21,11 @@
 #   9. Configure log rotation
 #  10. Enable automatic security updates
 #  11. Install monitoring tools (node_exporter)
+#
+# Modes (each runs on its own and exits):
+#   --ci-deploy-wrapper-only   (root) install/refresh the CI deploy wrapper
+#   --tls-bootstrap            (deploy user, needs the docker group) obtain the
+#                              first certificates, see tls_bootstrap below
 # =============================================================================
 set -euo pipefail
 
@@ -30,8 +35,8 @@ log()  { echo -e "${GREEN}[PROVISION]${NC} $1"; }
 warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
 err()  { echo -e "${RED}[ERROR]${NC} $1" >&2; exit 1; }
 
-# ── Must run as root ─────────────────────────────────────────────────────────
-[[ "$EUID" -ne 0 ]] && err "Run as root: sudo $0"
+# ── Must run as root (the TLS bootstrap runs as the deploy user) ─────────────
+if [[ "${1:-}" != "--tls-bootstrap" && "$EUID" -ne 0 ]]; then err "Run as root: sudo $0"; fi
 
 # ── Variables (override via env) ──────────────────────────────────────────────
 DEPLOY_USER="${DEPLOY_USER:-lunex}"
@@ -74,9 +79,19 @@ install_ci_deploy_wrapper() {
 APP_DIR=/opt/lunex
 REGISTRY=${IMAGE_REGISTRY}
 IMAGE_PREFIX=${IMAGE_PREFIX}
+# Host names the wrapper probes through nginx after a deploy.
+PUBLIC_HOST=${DOMAIN}
+SANDBOX_HOST=${DOMAIN_SANDBOX}
 EOF
     chown root:root /etc/lunex/deploy.env
     chmod 0644 /etc/lunex/deploy.env
+
+    # Migration names (one per line) that root has reviewed although they change
+    # the schema in a way the previous image does not tolerate; read by the
+    # migration gate of lunex-deploy. Created empty, never overwritten.
+    if [[ ! -f /etc/lunex/contract-migrations.allow ]]; then
+        install -o root -g root -m 0644 /dev/null /etc/lunex/contract-migrations.allow
+    fi
 
     if ! id "${CI_DEPLOY_USER}" &>/dev/null; then
         useradd -m -s /bin/bash "${CI_DEPLOY_USER}"
@@ -120,8 +135,96 @@ EOF
     log "CI deploy wrapper installed (user ${CI_DEPLOY_USER} → sudo /usr/local/bin/lunex-deploy only)"
 }
 
+# ─────────────────────────────────────────────────────────────────────────────
+# TLS bootstrap. Idempotent; run as the deploy user once the env files exist:
+#   ACME_EMAIL=ops@example.org /opt/lunex/scripts/provision-vps.sh --tls-bootstrap
+#
+# nginx.prod.conf reads one certificate lineage per host from
+# /etc/letsencrypt/live/<host>/ and refuses to start without them, so the first
+# certificates are obtained before the stack exists:
+#   1. a throw-away nginx serves only /.well-known/acme-challenge/ on port 80
+#      from the same volume the real nginx and the certbot service share;
+#   2. certbot issues ONE certificate per host (--cert-name <host>) with the
+#      webroot authenticator, the same one `certbot renew` replays later;
+#   3. the throw-away nginx is removed.
+# Renewal then needs nothing manual: the certbot service renews every 12h and
+# nginx reloads every 6h (both in docker-compose.prod.yml). LUNEX_ACME_STAGING=1
+# uses the CA staging endpoint for a dry rehearsal.
+# ─────────────────────────────────────────────────────────────────────────────
+tls_bootstrap() {
+    local email="${ACME_EMAIL:-}"
+    [[ -n "${email}" ]] || err "Set ACME_EMAIL (contact address for the certificate authority)"
+    [[ -f "${APP_DIR}/docker/.env.prod" ]] || err "Missing ${APP_DIR}/docker/.env.prod (copy docker/.env.prod.example first)"
+
+    # compose renders the whole file; the images used here are never pulled.
+    export IMAGE_TAG="${IMAGE_TAG:-bootstrap}"
+    local compose=(docker compose -f "${APP_DIR}/docker/docker-compose.prod.yml" --env-file "${APP_DIR}/docker/.env.prod")
+    local hosts=("${DOMAIN}" "${DOMAIN_SANDBOX}" "${DOMAIN_TESTNET}")
+    local missing=() h
+    for h in "${hosts[@]}"; do
+        if ! "${compose[@]}" run --rm --no-deps -T --entrypoint sh certbot \
+                -c "test -s /etc/letsencrypt/live/${h}/fullchain.pem" >/dev/null 2>&1; then
+            missing+=("${h}")
+        fi
+    done
+    if [[ "${#missing[@]}" -eq 0 ]]; then
+        log "Certificates already present for: ${hosts[*]}"
+        return 0
+    fi
+
+    local tmp name="lunex-acme-bootstrap"
+    tmp="$(mktemp -d)"
+    chmod 0755 "${tmp}"
+    cat > "${tmp}/default.conf" <<'NGINX_BOOTSTRAP'
+server {
+    listen 80 default_server;
+    server_name _;
+    location /.well-known/acme-challenge/ { root /var/lib/letsencrypt; }
+    location / { return 404; }
+}
+NGINX_BOOTSTRAP
+    chmod 0644 "${tmp}/default.conf"
+    docker rm -f "${name}" >/dev/null 2>&1 || true
+    "${compose[@]}" run -d --no-deps -T --name "${name}" -p 80:80 \
+        -v "${tmp}:/etc/nginx/conf.d:ro" --entrypoint nginx nginx -g 'daemon off;' >/dev/null \
+        || { rm -rf "${tmp}"; err "Could not start the temporary ACME web server on port 80"; }
+
+    local up=0 i
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        if [[ "$(docker inspect -f '{{.State.Running}}' "${name}" 2>/dev/null)" == "true" ]]; then up=1; break; fi
+        sleep 1
+    done
+    if [[ "${up}" -ne 1 ]]; then
+        docker rm -f "${name}" >/dev/null 2>&1 || true
+        rm -rf "${tmp}"
+        err "The temporary ACME web server did not stay up"
+    fi
+
+    local extra="" rc=0
+    if [[ "${LUNEX_ACME_STAGING:-0}" == "1" ]]; then extra="--staging"; fi
+    for h in "${missing[@]}"; do
+        log "Requesting a certificate for ${h}"
+        # shellcheck disable=SC2086
+        "${compose[@]}" run --rm --no-deps -T --entrypoint certbot certbot certonly \
+            --webroot -w /var/lib/letsencrypt \
+            --cert-name "${h}" -d "${h}" \
+            --email "${email}" --agree-tos --no-eff-email --non-interactive ${extra} \
+            || { rc=1; break; }
+    done
+
+    docker rm -f "${name}" >/dev/null 2>&1 || true
+    rm -rf "${tmp}"
+    [[ "${rc}" -eq 0 ]] || err "Certificate issuance failed; nothing else was changed"
+    log "Certificates issued for: ${missing[*]}"
+}
+
 if [[ "${1:-}" == "--ci-deploy-wrapper-only" ]]; then
     install_ci_deploy_wrapper
+    exit 0
+fi
+
+if [[ "${1:-}" == "--tls-bootstrap" ]]; then
+    tls_bootstrap
     exit 0
 fi
 
@@ -543,14 +646,10 @@ log "    scp docker/.env.prod.example ${DEPLOY_USER}@${DOMAIN}:${APP_DIR}/docker
 log "    scp docker/.env.sandbox.example ${DEPLOY_USER}@${DOMAIN}:${APP_DIR}/docker/.env.sandbox"
 log "    # Then edit them: nano ${APP_DIR}/docker/.env.prod"
 log ""
-log " 3. Initial SSL certificates (run as ${DEPLOY_USER}):"
-log "    cd ${APP_DIR}"
-log "    # Start nginx first (HTTP only, no SSL block yet)"
-log "    docker compose -f docker/docker-compose.prod.yml up -d nginx"
-log "    docker compose -f docker/docker-compose.prod.yml run --rm certbot certonly \\"
-log "      --webroot --webroot-path=/var/lib/letsencrypt \\"
-log "      -d ${DOMAIN} -d ${DOMAIN_SANDBOX} -d ${DOMAIN_TESTNET} \\"
-log "      --email admin@lunes.io --agree-tos --no-eff-email"
+log " 3. Initial SSL certificates (run as ${DEPLOY_USER}, after step 2):"
+log "    ACME_EMAIL=ops@your-domain ${APP_DIR}/scripts/provision-vps.sh --tls-bootstrap"
+log "    # one certificate per host (${DOMAIN}, ${DOMAIN_SANDBOX}, ${DOMAIN_TESTNET}),"
+log "    # issued before the stack starts; renewal and nginx reload are automatic."
 log ""
 log " 4. Start all services (prod + sandbox):"
 log "    cd ${APP_DIR}"
@@ -566,8 +665,9 @@ log "      exec sandbox-api npx prisma migrate deploy"
 log ""
 log " 6. Add GitHub Actions secrets:"
 log "    VPS_HOST    = $(hostname -I | awk '{print $1}')"
-log "    VPS_USER    = ${DEPLOY_USER}"
-log "    VPS_SSH_KEY = (private key matching the public key above)"
+log "    VPS_CI_USER = ${CI_DEPLOY_USER}"
+log "    VPS_SSH_KEY = (private key matching CI_DEPLOY_SSH_PUBKEY)"
+log "    plus the PROD_/SANDBOX_ frontend variables listed in .github/workflows/deploy.yml"
 log ""
 log " Domains:"
 log "    Production : https://${DOMAIN}"

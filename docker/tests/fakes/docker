@@ -1,0 +1,99 @@
+#!/bin/bash
+# Test double for the docker CLI used by docker/deploy/lunex-deploy and
+# scripts/provision-vps.sh. Behaviour is driven by files in $FAKE (see
+# docker/tests/deploy-lib.mjs); every call is appended to $FAKE/log.
+# bash 3.2 compatible (the harness also runs on macOS).
+echo "docker $*" >> "$FAKE/log"
+flag() { [ -f "$FAKE/$1" ]; }
+val() { if [ -f "$FAKE/$1" ]; then tr -d '\n' < "$FAKE/$1"; fi; }
+in_list() { case " $(val "$1") " in *" $2 "*) return 0;; esac; return 1; }
+
+case "$1" in
+  compose)
+    shift
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -f|--env-file|--profile) shift 2 ;;
+        *) break ;;
+      esac
+    done
+    sub="$1"; shift
+    case "$sub" in
+      config) flag config_fail && exit 1; exit 0 ;;
+      pull)
+        for s in "$@"; do
+          if [ "$s" = admin ] && flag admin_pull_fail; then exit 1; fi
+        done
+        flag pull_fail && exit 1
+        exit 0 ;;
+      exec)
+        [ "$1" = "-T" ] && shift
+        svc="$1"; shift
+        all="$*"
+        case "$all" in
+          *"wget"*"/health"*)
+            tag="$(val api_tag)"
+            if in_list bad_tags "$tag"; then exit 1; fi
+            echo '{"status":"ok","db":"connected","redis":"connected"}'
+            exit 0 ;;
+          *"wget"*) flag frontend_fail && exit 1; exit 0 ;;
+          *pg_dump*)
+            flag backup_fail && exit 1
+            echo "PGDMP-fake-dump"
+            exit 0 ;;
+          pg_restore*) cat > /dev/null; flag restore_fail && exit 1; exit 0 ;;
+          *to_regclass*) flag has_fail && exit 1; echo "$(val has_table)"; exit 0 ;;
+          *_prisma_migrations*) flag applied_fail && exit 1; if [ -f "$FAKE/applied" ]; then cat "$FAKE/applied"; fi; exit 0 ;;
+          nginx*) exit 0 ;;
+        esac
+        exit 0 ;;
+      run)
+        all="$*"
+        case "$all" in
+          *"prisma migrate deploy"*)
+            echo "MIGRATE tag=${IMAGE_TAG:-}" >> "$FAKE/log"
+            flag migrate_fail && exit 1
+            exit 0 ;;
+          *"prisma/migrations"*) flag dump_fail && exit 1; if [ -f "$FAKE/migrations_sql" ]; then cat "$FAKE/migrations_sql"; fi; exit 0 ;;
+          *"nginx -t"*) flag nginx_validate_fail && exit 1; exit 0 ;;
+          *"test -s /etc/letsencrypt/live/"*)
+            h="${all#*live/}"; h="${h%%/*}"
+            in_list certs_present "$h" && exit 0
+            exit 1 ;;
+          *"certbot certonly"*) flag certbot_fail && exit 1; exit 0 ;;
+          *"--name lunex-acme-bootstrap"*) flag bootstrap_fail && exit 1; exit 0 ;;
+        esac
+        exit 0 ;;
+      up)
+        echo "UP tag=${IMAGE_TAG:-} args=$* head=$(val head)" >> "$FAKE/log"
+        for s in "$@"; do
+          case "$s" in
+            api|sandbox-api) printf '%s' "${IMAGE_TAG:-}" > "$FAKE/api_tag" ;;
+          esac
+        done
+        flag up_fail && exit 1
+        exit 0 ;;
+      ps)
+        svc=""
+        for s in "$@"; do svc="$s"; done
+        if in_list running "$svc"; then echo "cid-$svc"; fi
+        exit 0 ;;
+    esac
+    exit 0 ;;
+  inspect)
+    case "$*" in
+      *"Config.Image"*) echo "ghcr.io/lunes-project/lunex/api:$(val api_tag)"; exit 0 ;;
+      *"State.Running"*) echo "true"; exit 0 ;;
+      *"State.Health"*)
+        tag="$(val api_tag)"
+        if in_list relayer_bad_tags "$tag"; then echo unhealthy; else echo healthy; fi
+        exit 0 ;;
+    esac
+    exit 0 ;;
+  images)
+    repo="${2##*/}"
+    if [ -f "$FAKE/images_$repo" ]; then cat "$FAKE/images_$repo"; fi
+    exit 0 ;;
+  rmi|image|rm) exit 0 ;;
+esac
+exit 0

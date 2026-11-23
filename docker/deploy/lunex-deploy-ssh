@@ -18,5 +18,13 @@ if [[ "$orig" == *$'\n'* ]] || [[ ! "$orig" =~ ^[a-z0-9\ -]{1,80}$ ]]; then
 fi
 read -r -a args <<<"$orig"
 # Accept both "prod <tag>" and "lunex-deploy prod <tag>".
-[[ "${args[0]:-}" == "lunex-deploy" ]] && args=("${args[@]:1}")
+if [[ "${args[0]:-}" == "lunex-deploy" ]]; then args=("${args[@]:1}"); fi
+# Exact command shapes only; the root wrapper validates the values again.
+case "${args[0]:-}:${#args[@]}" in
+  prod:2|sandbox:2|rollback:1|status:1) ;;
+  *)
+    echo "lunex-deploy-ssh: rejected command" >&2
+    exit 2
+    ;;
+esac
 exec sudo -n /usr/local/bin/lunex-deploy "${args[@]}"

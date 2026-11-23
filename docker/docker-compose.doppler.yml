@@ -10,15 +10,27 @@
 #
 #  O Doppler injeta todas as variáveis de ambiente antes do compose iniciar.
 #  O compose repassa apenas as vars necessárias para cada container.
-#  Nenhum arquivo .env toca o disco da VPS.
+#  Nenhum arquivo .env toca o disco da VPS (convenção de env-file: este caminho
+#  não usa --env-file; os demais usam docker/.env.<stack>).
+#
+#  Painel admin: opt-in (`--profile admin`), com papel de banco próprio
+#  (ADMIN_DB_USER/ADMIN_DB_PASSWORD) que precisa ser provisionado antes.
+#  Limites de memória/CPU são para um host compartilhado; ajuste à máquina.
 # ─────────────────────────────────────────────────────────────────────────────
+
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
 
 services:
 
   # ── PostgreSQL ────────────────────────────────────────────────────────────
   postgres:
-    image: postgres:15-alpine
+    <<: *hardening
+    image: postgres:15.8-alpine
     restart: unless-stopped
+    mem_limit: 3g
+    cpus: 2.0
     environment:
       POSTGRES_DB: lunex_spot
       POSTGRES_USER: ${DB_USER:-lunex}
@@ -36,8 +48,11 @@ services:
 
   # ── Redis ─────────────────────────────────────────────────────────────────
   redis:
-    image: redis:7-alpine
+    <<: *hardening
+    image: redis:7.2.5-alpine
     restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1.0
     command: >
       redis-server
       --requirepass ${REDIS_PASSWORD:?Defina REDIS_PASSWORD no Doppler}
@@ -59,10 +74,16 @@ services:
 
   # ── Spot API ──────────────────────────────────────────────────────────────
   api:
+    <<: *hardening
     build:
       context: ../spot-api
       dockerfile: ../docker/Dockerfile.api
     restart: unless-stopped
+    mem_limit: 1g
+    cpus: 2.0
+    pids_limit: 512
+    cap_drop:
+      - ALL
     depends_on:
       postgres:
         condition: service_healthy
@@ -71,15 +92,28 @@ services:
     environment:
       # Doppler já injetou essas vars no processo do compose — apenas repassamos
       NODE_ENV: production
+      # Heap abaixo do mem_limit; pool do Prisma fixo (não depende de nº de CPUs).
+      NODE_OPTIONS: --max-old-space-size=768
       PORT: "4000"
       WS_PORT: "4001"
+      # Service-to-service listener (admin server actions, healthcheck); never published.
+      INTERNAL_HTTP_PORT: "4002"
       # nginx overwrites X-Forwarded-For with $remote_addr → exactly 1 hop.
       TRUST_PROXY: "1"
-      DATABASE_URL: postgresql://${DB_USER:-lunex}:${DB_PASSWORD}@postgres:5432/lunex_spot?schema=public
+      DATABASE_URL: postgresql://${DB_USER:-lunex}:${DB_PASSWORD}@postgres:5432/lunex_spot?schema=public&connection_limit=${API_DB_POOL_SIZE:-10}
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
       # Secrets sensíveis — vêm do Doppler, nunca escritos em arquivo
       RELAYER_SEED: ${RELAYER_SEED}
-      BRIDGE_ADMIN_SEED: ${BRIDGE_ADMIN_SEED}
+      # Sem chave de custódia da ponte neste container (a ponte roda em processo próprio).
+      # Liquidação on-chain e reconciliação de vault: chaves explícitas e obrigatórias —
+      # valor ausente falha o compose em vez de desligar a função em silêncio.
+      SETTLEMENT_ENABLED: ${SETTLEMENT_ENABLED:?Defina SETTLEMENT_ENABLED no Doppler (true para liquidar on-chain)}
+      VAULT_RECONCILIATION_ENABLED: ${VAULT_RECONCILIATION_ENABLED:?Defina VAULT_RECONCILIATION_ENABLED no Doppler}
+      MAX_SETTLE_CONCURRENCY: ${MAX_SETTLE_CONCURRENCY:-8}
+      MARGIN_ENABLED: "false"
+      LISTING_MANAGER_CONTRACT_ADDRESS: ${LISTING_MANAGER_CONTRACT_ADDRESS:?Defina LISTING_MANAGER_CONTRACT_ADDRESS no Doppler}
+      LIQUIDITY_LOCK_CONTRACT_ADDRESS: ${LIQUIDITY_LOCK_CONTRACT_ADDRESS:?Defina LIQUIDITY_LOCK_CONTRACT_ADDRESS no Doppler}
+      ASYMMETRIC_PAIR_CODE_HASH: ${ASYMMETRIC_PAIR_CODE_HASH:-}
       ADMIN_SECRET: ${ADMIN_SECRET}
       SESSION_SECRET: ${SESSION_SECRET:?Defina SESSION_SECRET no Doppler}
       LUNES_WS_URL: ${LUNES_WS_URL}
@@ -103,7 +137,7 @@ services:
       - "127.0.0.1:4000:4000"
       - "127.0.0.1:4001:4001"
     healthcheck:
-      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:4000/health"]
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:4002/health"]
       interval: 30s
       timeout: 5s
       start_period: 15s
@@ -111,6 +145,9 @@ services:
 
   # ── Frontend DEX ──────────────────────────────────────────────────────────
   frontend:
+    <<: *hardening
+    mem_limit: 128m
+    cpus: 0.5
     build:
       context: ../lunes-dex-main
       dockerfile: ../docker/Dockerfile.frontend
@@ -128,8 +165,20 @@ services:
         REACT_APP_TOKEN_LETH: ${LETH_ADDRESS:-}
         REACT_APP_TOKEN_GMC: ${GMC_ADDRESS:-}
         REACT_APP_TOKEN_LUP: ${LUP_ADDRESS:-}
-        REACT_APP_ENABLE_STAKING: "true"
-        REACT_APP_ENABLE_REWARDS: "true"
+        # Mode flags (feature-flag contract): explicit on every build. Unset means on;
+        # set ENABLE_<MODE>=false to switch a mode off (operational kill switch).
+        # Mainnet has no faucet: REACT_APP_FAUCET_URL is empty, so set ENABLE_FAUCET=false.
+        REACT_APP_ENABLE_STAKING: ${ENABLE_STAKING:-true}
+        REACT_APP_ENABLE_SPOT: ${ENABLE_SPOT:-true}
+        REACT_APP_ENABLE_LISTING: ${ENABLE_LISTING:-true}
+        REACT_APP_ENABLE_MARGIN: ${ENABLE_MARGIN:-true}
+        REACT_APP_ENABLE_ASYMMETRIC: ${ENABLE_ASYMMETRIC:-true}
+        REACT_APP_ENABLE_GOVERNANCE: ${ENABLE_GOVERNANCE:-true}
+        REACT_APP_ENABLE_REWARDS: ${ENABLE_REWARDS:-true}
+        REACT_APP_ENABLE_AFFILIATES: ${ENABLE_AFFILIATES:-true}
+        REACT_APP_ENABLE_COPYTRADE: ${ENABLE_COPYTRADE:-true}
+        REACT_APP_ENABLE_AGENTS: ${ENABLE_AGENTS:-true}
+        REACT_APP_ENABLE_FAUCET: ${ENABLE_FAUCET:-true}
         REACT_APP_DEV_MODE: "false"
         REACT_APP_API_URL: ${REACT_APP_SPOT_API_URL}
         REACT_APP_SPOT_WS_URL: ${REACT_APP_SPOT_WS_URL:-}
@@ -159,30 +208,53 @@ services:
       - "3000"
 
   # ── Admin Panel ───────────────────────────────────────────────────────────
+  # OPT-IN (`--profile admin`): papel de banco dedicado, nunca o usuário da API.
   admin:
+    <<: *hardening
+    profiles: ["admin"]
     build:
       context: ../lunex-admin
       dockerfile: ../docker/Dockerfile.admin
     restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
+    cap_drop:
+      - ALL
     depends_on:
       postgres:
         condition: service_healthy
+      api:
+        condition: service_healthy
     environment:
       NODE_ENV: production
-      DATABASE_URL: postgresql://${DB_USER:-lunex}:${DB_PASSWORD}@postgres:5432/lunex_spot?schema=public
+      NODE_OPTIONS: --max-old-space-size=384
+      DATABASE_URL: postgresql://${ADMIN_DB_USER:?Defina ADMIN_DB_USER no Doppler (papel de banco do painel, diferente de DB_USER)}:${ADMIN_DB_PASSWORD:?Defina ADMIN_DB_PASSWORD no Doppler}@postgres:5432/lunex_spot?schema=public&connection_limit=${ADMIN_DB_POOL_SIZE:-3}
       NEXTAUTH_SECRET: ${NEXTAUTH_SECRET:?Defina NEXTAUTH_SECRET no Doppler}
       NEXTAUTH_URL: ${NEXTAUTH_URL:-https://admin.lunex.io}
+      # As server actions do painel chamam a API com o bearer admin.
+      SPOT_API_URL: http://api:4002
+      ADMIN_SECRET: ${ADMIN_SECRET:?Defina ADMIN_SECRET no Doppler}
     ports:
       - "127.0.0.1:3001:3001"
 
   # ── nginx (reverse proxy público) ────────────────────────────────────────
   nginx:
-    image: nginx:1.25-alpine
+    <<: *hardening
+    image: nginx:1.25.5-alpine
     restart: unless-stopped
+    mem_limit: 256m
+    cpus: 1.0
     depends_on:
-      - api
-      - frontend
-      - admin
+      api:
+        condition: service_started
+      frontend:
+        condition: service_started
+      # admin é opt-in (profile): nunca obrigatório. nginx.prod.conf precisa
+      # resolver o upstream do admin em tempo de requisição.
+      admin:
+        condition: service_started
+        required: false
     volumes:
       # IN-09: nginx.prod.conf is an http-context include (no events{}/http{}).
       # It is also an envsubst template (^LUNEX_ vars): mounted under

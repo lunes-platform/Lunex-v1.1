@@ -1,0 +1,3 @@
+#!/bin/bash
+# Records what the forced-command wrapper would hand to the root wrapper.
+echo "SUDO $*"

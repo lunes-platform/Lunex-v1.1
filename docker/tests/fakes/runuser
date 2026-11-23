@@ -1,0 +1,5 @@
+#!/bin/bash
+# runuser -u <user> -- cmd...
+echo "runuser $*" >> "$FAKE/log"
+shift 3
+exec "$@"

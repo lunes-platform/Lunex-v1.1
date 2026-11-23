@@ -32,6 +32,9 @@ jobs:
       - name: Validate security and runbook docs
         run: node scripts/check-ops-docs.cjs
 
+      - name: Check contract metadata (spot-api/abis and DEX UI copies)
+        run: npm run contracts:metadata:check
+
   validate:
     name: Validate (${{ matrix.project }})
     runs-on: ubuntu-latest

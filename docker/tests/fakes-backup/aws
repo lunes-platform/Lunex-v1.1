@@ -1,0 +1,25 @@
+#!/bin/sh
+echo "aws $*" >> "$FAKE/log"
+# skip global options
+while [ "${1#--}" != "$1" ] && [ "$1" = "--endpoint-url" ]; do shift 2; done
+svc="$1"; cmd="$2"
+case "$svc $cmd" in
+  "s3 cp")
+    [ -f "$FAKE/upload_fail" ] && { echo "upload failed: Could not connect to the endpoint URL" >&2; exit 1; }
+    src="$3"; dst="$4"
+    mkdir -p "$FAKE/remote"
+    cp "$src" "$FAKE/remote/$(basename "$dst")" ;;
+  "s3api head-object")
+    key=""
+    while [ $# -gt 0 ]; do case "$1" in --key) key="$2"; shift 2 ;; *) shift ;; esac; done
+    f="$FAKE/remote/$(basename "$key")"
+    [ -f "$f" ] || { echo "An error occurred (404) when calling the HeadObject operation: Not Found" >&2; exit 254; }
+    n=$(wc -c < "$f" | tr -d ' ')
+    [ -f "$FAKE/head_mismatch" ] && n=$((n - 1))
+    echo "$n" ;;
+  "s3 ls")
+    [ -f "$FAKE/s3_listing" ] && cat "$FAKE/s3_listing"
+    exit 0 ;;
+  "s3 rm") : ;;
+esac
+exit 0

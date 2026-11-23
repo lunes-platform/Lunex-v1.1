@@ -18,10 +18,11 @@ alerting:
 
 # ── Scrape Targets ────────────────────────────────────────────────────────────
 scrape_configs:
-  # Lunex API (Express + prom-client)
+  # Lunex API (Express + prom-client), scraped on the internal listener
+  # (INTERNAL_HTTP_PORT): the public port redirects plain HTTP in production.
   - job_name: lunex_api
     static_configs:
-      - targets: ['api:4000']
+      - targets: ['api:4002']
     metrics_path: /metrics
     scrape_interval: 15s
     scrape_timeout: 10s
@@ -31,10 +32,18 @@ scrape_configs:
     static_configs:
       - targets: ['localhost:9090']
 
-  # Node Exporter (host system metrics — runs on host:9100)
+  # Node Exporter (host system metrics + backup textfile metrics). Runs as the
+  # `node-exporter` service on internal_network, with the host root mounted
+  # read-only; a host process bound to 127.0.0.1 is unreachable from here.
   - job_name: node_exporter
     static_configs:
-      - targets: ['host.docker.internal:9100']
+      - targets: ['node-exporter:9100']
+    scrape_interval: 30s
+
+  # Alertmanager self-metrics (notification failures, cluster state)
+  - job_name: alertmanager
+    static_configs:
+      - targets: ['alertmanager:9093']
     scrape_interval: 30s
 
   # Postgres Exporter
@@ -103,10 +112,12 @@ scrape_configs:
 
   # Internal service probes that do not expose Prometheus metrics but must be
   # reachable for listing proof verification and indexer-backed reads.
+  # Uses the plain-HTTP module: these targets are http:// on the internal
+  # network, so the TLS-requiring http_2xx module can never succeed on them.
   - job_name: internal_http_probe
     metrics_path: /probe
     params:
-      module: [http_2xx]
+      module: [http_2xx_plain]
     static_configs:
       - targets:
           - http://subquery-node:3000/ready

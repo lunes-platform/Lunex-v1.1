@@ -1,0 +1,24 @@
+#!/bin/sh
+# Test double for pg_dump (docker/tests/backup-monitoring.test.mjs).
+# Writes the archive to the path given with -f. Behaviour is driven by files
+# in $FAKE; every call is appended to $FAKE/log.
+echo "pg_dump $*" >> "$FAKE/log"
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -f) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$out" ] || { echo "fake pg_dump: no -f given (output would go to a pipe)" >&2; exit 2; }
+size=20000
+[ -f "$FAKE/dump_size" ] && size=$(cat "$FAKE/dump_size")
+if [ -f "$FAKE/pg_dump_partial" ]; then
+  head -c 5000 /dev/zero > "$out"
+  echo "pg_dump: error: connection lost" >&2
+  exit 1
+fi
+[ -f "$FAKE/pg_dump_fail" ] && { echo "pg_dump: error: connection refused" >&2; exit 1; }
+printf 'PGDMP' > "$out"
+head -c "$size" /dev/zero >> "$out"
+exit 0

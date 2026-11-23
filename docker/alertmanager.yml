@@ -1,16 +1,14 @@
+# Rendered at container start by the entrypoint in docker-compose.prod.yml:
+# every dollar-brace placeholder below is substituted from the container environment, and the
+# container refuses to start while any of them is empty. Notification text is
+# defined inline (no template files are shipped).
 global:
   resolve_timeout: 5m
   smtp_from: 'lunex-alerts@lunes.io'
-  # Default de SMTP_HOST vem do compose (docker-compose.prod.yml); sintaxe de
-  # default inline (dois-pontos-hífen) não é suportada pelo sed do entrypoint.
   smtp_smarthost: '${SMTP_HOST}:587'
   smtp_auth_username: '${SMTP_USER}'
   smtp_auth_password: '${SMTP_PASSWORD}'
   smtp_require_tls: true
-
-# ── Notification Templates ────────────────────────────────────────────────────
-templates:
-  - '/etc/alertmanager/templates/*.tmpl'
 
 # ── Routing ───────────────────────────────────────────────────────────────────
 route:
@@ -21,6 +19,15 @@ route:
   receiver: 'ops-team'
 
   routes:
+    # Dead-man's switch: the always-firing Watchdog alert is the heartbeat that
+    # proves Prometheus -> Alertmanager -> internet works. Must stay first.
+    - match:
+        alertname: Watchdog
+      receiver: 'deadman'
+      group_wait: 0s
+      group_interval: 5m
+      repeat_interval: 5m
+
     # Critical: immediate page
     - match:
         severity: critical
@@ -39,12 +46,6 @@ route:
       receiver: 'ops-team'
       repeat_interval: 2h
 
-    # Silence DB backup failures on weekends (example)
-    - match:
-        alertname: DatabaseBackupFailed
-      receiver: 'ops-team'
-      repeat_interval: 24h
-
 # ── Inhibition ───────────────────────────────────────────────────────────────
 inhibit_rules:
   - source_match:
@@ -55,13 +56,22 @@ inhibit_rules:
 
 # ── Receivers ─────────────────────────────────────────────────────────────────
 receivers:
+  - name: 'deadman'
+    webhook_configs:
+      - url: '${DEADMAN_WEBHOOK_URL}'
+        send_resolved: false
+
   - name: 'ops-team'
     slack_configs:
       - api_url: '${SLACK_WEBHOOK_OPS}'
         channel: '#lunex-alerts'
         send_resolved: true
-        title: '{{ template "slack.title" . }}'
-        text: '{{ template "slack.text" . }}'
+        title: '{{ template "slack.default.title" . }}'
+        text: |-
+          {{ range .Alerts }}*{{ .Annotations.summary }}*
+          {{ .Annotations.description }}
+          Runbook: {{ .Annotations.runbook }}
+          {{ end }}
         color: '{{ if eq .Status "firing" }}{{ if eq (index .Alerts 0).Labels.severity "critical" }}danger{{ else }}warning{{ end }}{{ else }}good{{ end }}'
     email_configs:
       - to: '${ALERT_EMAIL_OPS}'
@@ -72,8 +82,12 @@ receivers:
       - api_url: '${SLACK_WEBHOOK_CRITICAL}'
         channel: '#lunex-oncall'
         send_resolved: true
-        title: '🚨 CRITICAL: {{ template "slack.title" . }}'
-        text: '{{ template "slack.text" . }}'
+        title: '🚨 CRITICAL: {{ template "slack.default.title" . }}'
+        text: |-
+          {{ range .Alerts }}*{{ .Annotations.summary }}*
+          {{ .Annotations.description }}
+          Runbook: {{ .Annotations.runbook }}
+          {{ end }}
         color: 'danger'
     pagerduty_configs:
       - routing_key: '${PAGERDUTY_ROUTING_KEY}'
@@ -84,6 +98,10 @@ receivers:
       - api_url: '${SLACK_WEBHOOK_SECURITY}'
         channel: '#lunex-security'
         send_resolved: true
-        title: '🔐 Security Alert: {{ template "slack.title" . }}'
-        text: '{{ template "slack.text" . }}'
+        title: '🔐 Security Alert: {{ template "slack.default.title" . }}'
+        text: |-
+          {{ range .Alerts }}*{{ .Annotations.summary }}*
+          {{ .Annotations.description }}
+          Runbook: {{ .Annotations.runbook }}
+          {{ end }}
         color: 'danger'

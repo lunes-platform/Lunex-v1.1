@@ -1,8 +1,34 @@
+# =============================================================================
+# Lunex DEX — Production stack (mainnet)
+#
+# Usage (one env-file per stack, always passed explicitly):
+#   docker compose -f docker/docker-compose.prod.yml \
+#     --env-file docker/.env.prod up -d
+#   # optional admin console (opt-in, see the `admin` service):
+#   docker compose -f docker/docker-compose.prod.yml \
+#     --env-file docker/.env.prod --profile admin up -d
+#
+# Environment file: docker/.env.prod (copy from docker/.env.prod.example).
+# Required variables use the compose `:?` form: an unset value fails the
+# render instead of silently turning a feature off.
+#
+# Resource limits (mem_limit/cpus) are sized for a single shared host; adjust
+# them to the machine, keeping postgres/redis/api as the last to be starved.
+# Images are pinned to exact versions; app images take an immutable IMAGE_TAG.
+# =============================================================================
+
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true
+
 services:
   # ── PostgreSQL (performance-tuned) ──
   postgres:
-    image: postgres:15-alpine
+    <<: *hardening
+    image: postgres:15.8-alpine
     restart: unless-stopped
+    mem_limit: 3g
+    cpus: 2.0
     command:
       - 'postgres'
       - '-c'
@@ -34,11 +60,17 @@ services:
 
   # ── Spot API ──
   api:
-    image: ${REGISTRY:-ghcr.io}/${IMAGE_PREFIX:-lunes-project/lunex}/api:${IMAGE_TAG:-latest}
+    <<: *hardening
+    image: ${REGISTRY:-ghcr.io}/${IMAGE_PREFIX:-lunes-project/lunex}/api:${IMAGE_TAG:?Set IMAGE_TAG (immutable git sha of the api image)}
     build:
       context: ../spot-api
       dockerfile: ../docker/Dockerfile.api
     restart: unless-stopped
+    mem_limit: 1g
+    cpus: 2.0
+    pids_limit: 512
+    cap_drop:
+      - ALL
     depends_on:
       postgres:
         condition: service_healthy
@@ -46,9 +78,17 @@ services:
         condition: service_healthy
     environment:
       NODE_ENV: production
-      DATABASE_URL: postgresql://${DB_USER:-lunex}:${DB_PASSWORD}@postgres:5432/lunex_spot?schema=public
+      # Heap cap kept below mem_limit so the process fails inside its own
+      # budget instead of being OOM-killed together with its neighbours.
+      NODE_OPTIONS: --max-old-space-size=768
+      # Pool size is pinned: Prisma otherwise derives it from the CPU count.
+      DATABASE_URL: postgresql://${DB_USER:-lunex}:${DB_PASSWORD}@postgres:5432/lunex_spot?schema=public&connection_limit=${API_DB_POOL_SIZE:-10}
       PORT: 4000
       WS_PORT: 4001
+      # Second listener for service-to-service calls on the private network
+      # (listing-relayer, admin server actions, healthcheck, metrics scrape).
+      # Never published and never an nginx upstream; refuses proxied requests.
+      INTERNAL_HTTP_PORT: 4002
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-https://lunex.lunes.io,https://lunex-sandbox.lunes.io}
       ALLOWED_WS_ORIGINS: ${ALLOWED_WS_ORIGINS:?Set ALLOWED_WS_ORIGINS}
       # nginx overwrites X-Forwarded-For with $remote_addr → exactly 1 hop
@@ -64,7 +104,20 @@ services:
       # Settlement attestor — must differ from RELAYER_SEED.
       ATTESTOR_SEED: ${ATTESTOR_SEED:?Set ATTESTOR_SEED}
       RELAYER_SEED: ${RELAYER_SEED:?Set RELAYER_SEED}
-      BRIDGE_ADMIN_SEED: ${BRIDGE_ADMIN_SEED:?Set BRIDGE_ADMIN_SEED}
+      # No bridge custody key in this container: the bridge runs as its own
+      # process and takes its key there, never in the public API environment.
+      # On-chain settlement and vault reconciliation are explicit, required
+      # switches: an unset value must fail the render, not disable them. Use
+      # 'false' deliberately (e.g. maintenance) and 'true' for normal operation.
+      SETTLEMENT_ENABLED: ${SETTLEMENT_ENABLED:?Set SETTLEMENT_ENABLED (true to settle on-chain, false only for deliberate maintenance)}
+      VAULT_RECONCILIATION_ENABLED: ${VAULT_RECONCILIATION_ENABLED:?Set VAULT_RECONCILIATION_ENABLED (true in production)}
+      MAX_SETTLE_CONCURRENCY: ${MAX_SETTLE_CONCURRENCY:-8}
+      # Margin has no on-chain custody; the production guards reject true.
+      MARGIN_ENABLED: 'false'
+      # Listing proofs (SUBQUERY_ENABLED) are only valid for these contracts.
+      LISTING_MANAGER_CONTRACT_ADDRESS: ${LISTING_MANAGER_CONTRACT_ADDRESS:?Set LISTING_MANAGER_CONTRACT_ADDRESS}
+      LIQUIDITY_LOCK_CONTRACT_ADDRESS: ${LIQUIDITY_LOCK_CONTRACT_ADDRESS:?Set LIQUIDITY_LOCK_CONTRACT_ADDRESS}
+      ASYMMETRIC_PAIR_CODE_HASH: ${ASYMMETRIC_PAIR_CODE_HASH:-}
       REDIS_URL: ${REDIS_URL:-redis://:${REDIS_PASSWORD}@redis:6379}
       MATCHING_LOCK_TTL_MS: ${MATCHING_LOCK_TTL_MS:-30000}
       MATCHING_LOCK_WAIT_MS: ${MATCHING_LOCK_WAIT_MS:-2000}
@@ -79,6 +132,16 @@ services:
       STAKING_CONTRACT_ADDRESS: ${STAKING_CONTRACT_ADDRESS:-}
       STAKING_CONTRACT_METADATA_PATH: ${STAKING_CONTRACT_METADATA_PATH:-./abis/Staking.json}
       SOCIAL_ANALYTICS_ENABLED: 'true'
+      # No default in production: name the deployment address file explicitly
+      # (blank keeps the RPC indexing path off; SubQuery is the event source).
+      SOCIAL_ANALYTICS_ADDRESSES_PATH: ${SOCIAL_ANALYTICS_ADDRESSES_PATH:-}
+      # Signed reads accept the proof from headers only unless set to true.
+      ALLOW_QUERY_SIGNED_READS: ${ALLOW_QUERY_SIGNED_READS:-false}
+      # Blank = defaults under /app/abis (AsymmetricPair.contract, ListingManager.json,
+      # LiquidityLock.json). Production requires the bundle to stay inside abis/.
+      ASYMMETRIC_CONTRACT_BUNDLE_PATH: ${ASYMMETRIC_CONTRACT_BUNDLE_PATH:-}
+      LISTING_MANAGER_METADATA_PATH: ${LISTING_MANAGER_METADATA_PATH:-}
+      LIQUIDITY_LOCK_METADATA_PATH: ${LIQUIDITY_LOCK_METADATA_PATH:-}
       SUBQUERY_ENDPOINT: 'http://subquery-query:3000'
       SUBQUERY_ENABLED: 'true'
       ADMIN_SECRET: ${ADMIN_SECRET:?Set ADMIN_SECRET}
@@ -87,7 +150,7 @@ services:
       - internal_network
       - egress_network   # LUNES_WS_URL is a public wss endpoint
     healthcheck:
-      test: ['CMD-SHELL', 'wget -qO- http://localhost:4000/health || exit 1']
+      test: ['CMD-SHELL', 'wget -qO- http://localhost:4002/health || exit 1']
       interval: 15s
       timeout: 5s
       retries: 5
@@ -95,7 +158,10 @@ services:
 
   # ── Frontend DEX ──
   frontend:
-    image: ${REGISTRY:-ghcr.io}/${IMAGE_PREFIX:-lunes-project/lunex}/frontend:${IMAGE_TAG:-latest}
+    <<: *hardening
+    image: ${REGISTRY:-ghcr.io}/${IMAGE_PREFIX:-lunes-project/lunex}/frontend:${IMAGE_TAG:?Set IMAGE_TAG (immutable git sha of the frontend image)}
+    mem_limit: 128m
+    cpus: 0.5
     build:
       context: ../lunes-dex-main
       dockerfile: ../docker/Dockerfile.frontend
@@ -113,8 +179,20 @@ services:
         REACT_APP_TOKEN_LETH: ${LETH_ADDRESS:-}
         REACT_APP_TOKEN_GMC: ${GMC_ADDRESS:-}
         REACT_APP_TOKEN_LUP: ${LUP_ADDRESS:-}
-        REACT_APP_ENABLE_STAKING: 'true'
-        REACT_APP_ENABLE_REWARDS: 'true'
+        # Mode flags (feature-flag contract): explicit on every build. Unset means on;
+        # set ENABLE_<MODE>=false to switch a mode off (operational kill switch).
+        # Mainnet has no faucet: REACT_APP_FAUCET_URL is empty, so set ENABLE_FAUCET=false.
+        REACT_APP_ENABLE_STAKING: ${ENABLE_STAKING:-true}
+        REACT_APP_ENABLE_SPOT: ${ENABLE_SPOT:-true}
+        REACT_APP_ENABLE_LISTING: ${ENABLE_LISTING:-true}
+        REACT_APP_ENABLE_MARGIN: ${ENABLE_MARGIN:-true}
+        REACT_APP_ENABLE_ASYMMETRIC: ${ENABLE_ASYMMETRIC:-true}
+        REACT_APP_ENABLE_GOVERNANCE: ${ENABLE_GOVERNANCE:-true}
+        REACT_APP_ENABLE_REWARDS: ${ENABLE_REWARDS:-true}
+        REACT_APP_ENABLE_AFFILIATES: ${ENABLE_AFFILIATES:-true}
+        REACT_APP_ENABLE_COPYTRADE: ${ENABLE_COPYTRADE:-true}
+        REACT_APP_ENABLE_AGENTS: ${ENABLE_AGENTS:-true}
+        REACT_APP_ENABLE_FAUCET: ${ENABLE_FAUCET:-true}
         REACT_APP_DEV_MODE: 'false'
         REACT_APP_API_URL: ${REACT_APP_SPOT_API_URL}
         REACT_APP_SPOT_WS_URL: ${REACT_APP_SPOT_WS_URL:-}
@@ -133,7 +211,7 @@ services:
         REACT_APP_TURNSTILE_SITE_KEY: ${TURNSTILE_SITE_KEY:-}
         # When set, also set SENTRY_INGEST_ORIGIN (nginx CSP connect-src).
         REACT_APP_SENTRY_DSN: ${FRONTEND_SENTRY_DSN:-}
-        REACT_APP_VERSION: ${IMAGE_TAG:-dev}
+        REACT_APP_VERSION: ${IMAGE_TAG}
         REACT_APP_MAINTENANCE: ${MAINTENANCE:-false}
         REACT_APP_FEATURE_MARGIN: ${FEATURE_MARGIN:-false}
         REACT_APP_NATIVE_EXISTENTIAL_DEPOSIT_LUNES: ${NATIVE_EXISTENTIAL_DEPOSIT_LUNES:-}
@@ -146,12 +224,24 @@ services:
       - internal_network
 
   # ── Admin (Next.js) ──
+  # OPT-IN: not started by default (`--profile admin`) until the owner decides
+  # where the admin app is served from (subdomain vs. path) and how it reaches
+  # the API. It never shares the API's database credentials: ADMIN_DB_USER /
+  # ADMIN_DB_PASSWORD name a dedicated Postgres role that MUST be provisioned
+  # before enabling the profile (see docker/.env.prod.example).
   admin:
-    image: ${REGISTRY:-ghcr.io}/${IMAGE_PREFIX:-lunes-project/lunex}/admin:${IMAGE_TAG:-latest}
+    <<: *hardening
+    profiles: ['admin']
+    image: ${REGISTRY:-ghcr.io}/${IMAGE_PREFIX:-lunes-project/lunex}/admin:${IMAGE_TAG:?Set IMAGE_TAG (immutable git sha of the admin image)}
     build:
       context: ../lunex-admin
       dockerfile: ../docker/Dockerfile.admin
     restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 256
+    cap_drop:
+      - ALL
     depends_on:
       postgres:
         condition: service_healthy
@@ -159,10 +249,15 @@ services:
         condition: service_healthy
     environment:
       NODE_ENV: production
-      DATABASE_URL: postgresql://${DB_USER:-lunex}:${DB_PASSWORD}@postgres:5432/lunex_spot?schema=public
+      NODE_OPTIONS: --max-old-space-size=384
+      DATABASE_URL: postgresql://${ADMIN_DB_USER:?Set ADMIN_DB_USER (dedicated Postgres role for the admin panel, not DB_USER)}:${ADMIN_DB_PASSWORD:?Set ADMIN_DB_PASSWORD}@postgres:5432/lunex_spot?schema=public&connection_limit=${ADMIN_DB_POOL_SIZE:-3}
       NEXTAUTH_URL: ${NEXTAUTH_URL:-https://lunex.lunes.io/admin}
       NEXTAUTH_SECRET: ${NEXTAUTH_SECRET:?Set NEXTAUTH_SECRET}
       NEXT_PUBLIC_API_URL: http://api:4000
+      # Server actions call the API with the admin bearer secret, over the
+      # internal listener (INTERNAL_HTTP_PORT of the api service).
+      SPOT_API_URL: http://api:4002
+      ADMIN_SECRET: ${ADMIN_SECRET:?Set ADMIN_SECRET}
       PORT: '3001'
     networks:
       - internal_network
@@ -178,8 +273,11 @@ services:
   # startup, substituting LUNES_CHAIN_ID / LUNES_WS_URL / LUNES_START_BLOCK.
   # The committed project.yaml has dev defaults — production must override.
   subquery-node:
+    <<: *hardening
     image: subquerynetwork/subql-node-substrate:v6.4.0
     restart: unless-stopped
+    mem_limit: 1g
+    cpus: 1.5
     depends_on:
       postgres:
         condition: service_healthy
@@ -216,8 +314,11 @@ services:
 
   # ── SubQuery Query (GraphQL API over indexed data) ──
   subquery-query:
+    <<: *hardening
     image: subquerynetwork/subql-query:v2.13.1
     restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1.0
     depends_on:
       subquery-node:
         condition: service_healthy
@@ -230,7 +331,6 @@ services:
       PORT: '3000'
     command:
       - --name=lunex-subquery
-      - --playground
       - --indexer=http://subquery-node:3000
     networks:
       - internal_network
@@ -238,20 +338,39 @@ services:
   # ── Listing Relayer ──
   # Consumes finalized listing/lock events and calls protected spot-api
   # endpoints. State is persisted so restarts replay a bounded finalized window.
+  # Runs compiled code from the api image (no host bind mount, no ts-node);
+  # the image build fails if the entry file below is not part of the build
+  # (REQUIRED_DIST in docker/Dockerfile.api).
   listing-relayer:
-    image: ${REGISTRY:-ghcr.io}/${IMAGE_PREFIX:-lunes-project/lunex}/api:${IMAGE_TAG:-latest}
+    <<: *hardening
+    image: ${REGISTRY:-ghcr.io}/${IMAGE_PREFIX:-lunes-project/lunex}/api:${IMAGE_TAG:?Set IMAGE_TAG (immutable git sha of the api image)}
     restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
+    cap_drop:
+      - ALL
     depends_on:
       api:
         condition: service_healthy
       subquery-query:
         condition: service_started
     working_dir: /app
-    command: ['npx', 'ts-node', '/scripts/listing-relayer.ts']
+    command: ['node', 'dist/workers/listing-relayer.js']
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -qO- http://127.0.0.1:9471/metrics >/dev/null || exit 1']
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     environment:
       NODE_ENV: production
+      NODE_OPTIONS: --max-old-space-size=192
       LUNES_WS_URL: ${LUNES_WS_URL:?Set LUNES_WS_URL}
-      SPOT_API_URL: http://api:4000
+      # Internal listener of the api service (INTERNAL_HTTP_PORT).
+      SPOT_API_URL: http://api:4002
+      LISTING_MANAGER_METADATA_PATH: ${LISTING_MANAGER_METADATA_PATH:-}
+      LIQUIDITY_LOCK_METADATA_PATH: ${LIQUIDITY_LOCK_METADATA_PATH:-}
       LISTING_MANAGER_CONTRACT_ADDRESS: ${LISTING_MANAGER_CONTRACT_ADDRESS:?Set LISTING_MANAGER_CONTRACT_ADDRESS}
       LIQUIDITY_LOCK_CONTRACT_ADDRESS: ${LIQUIDITY_LOCK_CONTRACT_ADDRESS:?Set LIQUIDITY_LOCK_CONTRACT_ADDRESS}
       ADMIN_SECRET: ${ADMIN_SECRET:?Set ADMIN_SECRET}
@@ -260,7 +379,6 @@ services:
       LISTING_RELAYER_REPLAY_BLOCKS: ${LISTING_RELAYER_REPLAY_BLOCKS:-128}
       LISTING_RELAYER_METRICS_PORT: '9471'
     volumes:
-      - ../scripts:/scripts:ro
       - listingrelayerdata:/app/.state
     networks:
       - internal_network
@@ -268,12 +386,22 @@ services:
 
   # ── Nginx Reverse Proxy ──
   nginx:
-    image: nginx:1.25-alpine
+    <<: *hardening
+    image: nginx:1.25.5-alpine
     restart: unless-stopped
+    mem_limit: 256m
+    cpus: 1.0
     depends_on:
-      - api
-      - frontend
-      - admin
+      api:
+        condition: service_started
+      frontend:
+        condition: service_started
+      # admin is opt-in (profile): ordered after it when enabled, never required.
+      # nginx.prod.conf must therefore resolve the admin upstream at request
+      # time; a static `upstream` to a stopped admin stops nginx from booting.
+      admin:
+        condition: service_started
+        required: false
     ports:
       - '80:80'
       - '443:443'
@@ -300,8 +428,11 @@ services:
   # AOF enabled — nonces & matching locks are critical state, not pure cache.
   # appendfsync=everysec: max 1s of data loss in crash, near-zero write overhead.
   redis:
-    image: redis:7-alpine
+    <<: *hardening
+    image: redis:7.2.5-alpine
     restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1.0
     # IN-04: `noeviction` — never silently evict a nonce/session/lock under
     # memory pressure (allkeys-lru / volatile-* would evict TTL'd nonces and
     # re-open a replay window); writes fail loudly instead (alert on
@@ -315,8 +446,6 @@ services:
       --appendfsync everysec
       --auto-aof-rewrite-percentage 100
       --auto-aof-rewrite-min-size 64mb
-    security_opt:
-      - no-new-privileges:true
     environment:
       REDISCLI_AUTH: ${REDIS_PASSWORD}
     networks:
@@ -331,8 +460,11 @@ services:
 
   # ── Postgres Exporter (Prometheus) ──
   postgres-exporter:
+    <<: *hardening
     image: prometheuscommunity/postgres-exporter:v0.15.0
     restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.25
     depends_on:
       postgres:
         condition: service_healthy
@@ -348,8 +480,11 @@ services:
 
   # ── Redis Exporter (Prometheus) ──
   redis-exporter:
+    <<: *hardening
     image: oliver006/redis_exporter:v1.63.0
     restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.25
     depends_on:
       redis:
         condition: service_healthy
@@ -362,8 +497,11 @@ services:
   # ── Nginx Prometheus Exporter ──
   # Reads stub_status from nginx:8888 and exports as Prometheus metrics.
   nginx-exporter:
+    <<: *hardening
     image: nginx/nginx-prometheus-exporter:1.1.0
     restart: unless-stopped
+    mem_limit: 64m
+    cpus: 0.25
     depends_on:
       - nginx
     command:
@@ -375,8 +513,11 @@ services:
   # Required by the `ssl_expiry` and `http_probe` jobs in prometheus.yml so
   # the SSLCertificateExpiringSoon alert actually has data to fire on.
   blackbox-exporter:
+    <<: *hardening
     image: prom/blackbox-exporter:v0.25.0
     restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.25
     volumes:
       - ./blackbox-exporter.yml:/config/blackbox.yml:ro
     command:
@@ -390,10 +531,45 @@ services:
       timeout: 5s
       retries: 3
 
+  # ── Node Exporter (host metrics + backup textfile metrics) ──
+  # Runs as a container on internal_network so Prometheus can reach it by name
+  # (a host-level exporter listening on 127.0.0.1 is not reachable from the
+  # internal network). The host root is mounted read-only and read through
+  # --path.rootfs, so filesystem metrics describe the host, mountpoint="/".
+  # The backup volume is mounted read-only: backup.sh writes
+  # lunex_backup.prom there and the textfile collector exports it.
+  node-exporter:
+    <<: *hardening
+    image: prom/node-exporter:v1.8.2
+    restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.25
+    cap_drop:
+      - ALL
+    command:
+      - '--path.rootfs=/host'
+      - '--collector.disable-defaults'
+      - '--collector.cpu'
+      - '--collector.diskstats'
+      - '--collector.filesystem'
+      - '--collector.loadavg'
+      - '--collector.meminfo'
+      - '--collector.uname'
+      - '--collector.textfile'
+      - '--collector.textfile.directory=/var/lib/lunex-backup/metrics'
+    volumes:
+      - /:/host:ro,rslave
+      - backupdata:/var/lib/lunex-backup:ro
+    networks:
+      - internal_network
+
   # ── Prometheus ──
   prometheus:
+    <<: *hardening
     image: prom/prometheus:v2.51.0
     restart: unless-stopped
+    mem_limit: 1g
+    cpus: 1.0
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./alert-rules.yml:/etc/prometheus/alert-rules.yml:ro
@@ -408,8 +584,11 @@ services:
 
   # ── Grafana ──
   grafana:
+    <<: *hardening
     image: grafana/grafana:10.4.0
     restart: unless-stopped
+    mem_limit: 512m
+    cpus: 0.5
     depends_on:
       - prometheus
     environment:
@@ -424,12 +603,18 @@ services:
       - internal_network
 
   # ── DB Backup ──
-  # Daily at 01:00 UTC. S3 upload is REQUIRED in production — set
-  # BACKUP_S3_BUCKET + AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY.
-  # Local retention: 7 days. S3 retention: 30 days.
+  # Daily at BACKUP_HOUR_UTC (default 01:00 UTC); a catch-up run happens at
+  # start when no verified backup is younger than 26h. S3 upload is REQUIRED
+  # in production — set BACKUP_S3_BUCKET + AWS_ACCESS_KEY_ID +
+  # AWS_SECRET_ACCESS_KEY. Local retention: 7 days. S3 retention: 30 days,
+  # never fewer than BACKUP_S3_MIN_KEEP archives. Success/failure is published
+  # as textfile metrics (see node-exporter below). Restore drill: /restore.sh.
   db-backup:
-    image: postgres:15-alpine
+    <<: *hardening
+    image: postgres:15.8-alpine
     restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.5
     depends_on:
       postgres:
         condition: service_healthy
@@ -445,29 +630,35 @@ services:
       AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-us-east-1}
       BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-7}
       BACKUP_S3_RETENTION_DAYS: ${BACKUP_S3_RETENTION_DAYS:-30}
+      BACKUP_S3_MIN_KEEP: ${BACKUP_S3_MIN_KEEP:-7}
+      BACKUP_MIN_BYTES: ${BACKUP_MIN_BYTES:-8192}
+      # Server-side encryption of every uploaded archive: AES256, or aws:kms
+      # (optionally with BACKUP_S3_KMS_KEY_ID). Empty endpoint = AWS S3.
+      BACKUP_S3_SSE: ${BACKUP_S3_SSE:-AES256}
+      BACKUP_S3_KMS_KEY_ID: ${BACKUP_S3_KMS_KEY_ID:-}
+      BACKUP_S3_ENDPOINT_URL: ${BACKUP_S3_ENDPOINT_URL:-}
+      BACKUP_HOUR_UTC: ${BACKUP_HOUR_UTC:-1}
     volumes:
       - ./backup.sh:/backup.sh:ro
+      - ./restore.sh:/restore.sh:ro
       - backupdata:/backups
+    # internal_network reaches postgres; egress_network reaches the object
+    # store (and the Alpine mirror used once to install the aws client).
     networks:
       - internal_network
-    # Run once at startup, then once per day at the configured hour (UTC).
-    # Sleep until the next 01:00 boundary instead of an unaligned 24h loop.
-    entrypoint: >-
-      /bin/sh -c '
-      chmod +x /backup.sh;
-      /backup.sh;
-      while :; do
-        NEXT=$$(date -u -d "tomorrow 01:00:00" +%s 2>/dev/null || date -u -v+1d -v01H -v00M -v00S +%s);
-        NOW=$$(date -u +%s);
-        SLEEP=$$((NEXT - NOW));
-        echo "[backup] sleeping $${SLEEP}s until next 01:00 UTC";
-        sleep $${SLEEP};
-        /backup.sh || echo "[backup] failed, will retry tomorrow";
-      done'
+      - egress_network
+    # The scheduler lives in backup.sh (epoch arithmetic only, no GNU/BSD date
+    # extensions, never sleeps less than 60s). It runs through sh, so it does
+    # not depend on the file mode of the read-only mount.
+    entrypoint: ['/bin/sh', '/backup.sh', 'daemon']
 
   # ── Certbot (SSL) ──
   certbot:
-    image: certbot/certbot
+    <<: *hardening
+    image: certbot/certbot:v2.11.0
+    restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.25
     depends_on:
       - nginx
     volumes:
@@ -478,31 +669,55 @@ services:
     entrypoint: "/bin/sh -c 'trap exit TERM; while :; do certbot renew; sleep 12h & wait $${!}; done;'"
 
   # ── Alertmanager ──
+  # Receivers are configured entirely from variables. Alertmanager does not
+  # expand ${VAR} in its config, so the entrypoint substitutes them with sed
+  # (busybox, no envsubst) and refuses to start, naming every variable that is
+  # empty, so an unset receiver is a loud restart loop instead of a silent
+  # hole. Values must not contain '|', '&' or backslash. Needs egress_network:
+  # Slack, PagerDuty, SMTP and the dead-man endpoint are all external.
   alertmanager:
+    <<: *hardening
     image: prom/alertmanager:v0.27.0
     restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.25
     volumes:
       - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml.template:ro
-    # Alertmanager NÃO expande ${VAR} no config — substituímos via sed no
-    # entrypoint (busybox, sem envsubst). Valores não podem conter '|' nem '&'.
-    # Webhook vazio ⇒ config inválida ⇒ container em restart loop (fail-closed visível).
     entrypoint:
       - /bin/sh
       - -c
       - |
+        set -eu
         cp /etc/alertmanager/alertmanager.yml.template /tmp/alertmanager.yml
-        for v in SLACK_WEBHOOK_OPS SLACK_WEBHOOK_CRITICAL SLACK_WEBHOOK_SECURITY ALERT_EMAIL_OPS SMTP_HOST SMTP_USER SMTP_PASSWORD PAGERDUTY_ROUTING_KEY; do
-          eval val="\$$$$v"
-          sed -i "s|\$${$$v}|$$val|g" /tmp/alertmanager.yml
+        missing=""
+        for v in SLACK_WEBHOOK_OPS SLACK_WEBHOOK_CRITICAL SLACK_WEBHOOK_SECURITY ALERT_EMAIL_OPS SMTP_HOST SMTP_USER SMTP_PASSWORD PAGERDUTY_ROUTING_KEY DEADMAN_WEBHOOK_URL; do
+          eval val="\$${$$v:-}"
+          if [ -z "$$val" ]; then
+            missing="$$missing $$v"
+            continue
+          fi
+          case "$$val" in
+            *'|'* | *'&'* | *'\'*)
+              echo "FATAL: $$v contains a character ('|', '&' or backslash) that the config renderer cannot substitute" >&2
+              exit 1
+              ;;
+          esac
+          sed "s|\$${$$v}|$$val|g" /tmp/alertmanager.yml > /tmp/alertmanager.yml.new
+          mv /tmp/alertmanager.yml.new /tmp/alertmanager.yml
         done
+        if [ -n "$$missing" ]; then
+          echo "FATAL: required alertmanager variables are not set:$$missing" >&2
+          exit 1
+        fi
         if grep -q '\$${' /tmp/alertmanager.yml; then
-          echo "FATAL: variáveis não substituídas no alertmanager.yml:" >&2
+          echo "FATAL: unsubstituted variables left in alertmanager.yml:" >&2
           grep -o '\$${[A-Z_]*}' /tmp/alertmanager.yml | sort -u >&2
           exit 1
         fi
         exec /bin/alertmanager --config.file=/tmp/alertmanager.yml --storage.path=/alertmanager --web.external-url=http://localhost:9093
     networks:
       - internal_network
+      - egress_network
     environment:
       SLACK_WEBHOOK_OPS: ${SLACK_WEBHOOK_OPS:-}
       SLACK_WEBHOOK_CRITICAL: ${SLACK_WEBHOOK_CRITICAL:-}
@@ -512,11 +727,17 @@ services:
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       PAGERDUTY_ROUTING_KEY: ${PAGERDUTY_ROUTING_KEY:-}
+      # Dead-man's-switch endpoint: pinged every few minutes by the always-
+      # firing Watchdog alert; the external service pages when pings stop.
+      DEADMAN_WEBHOOK_URL: ${DEADMAN_WEBHOOK_URL:-}
 
   # ── Loki (log aggregation) ──
   loki:
+    <<: *hardening
     image: grafana/loki:3.0.0
     restart: unless-stopped
+    mem_limit: 512m
+    cpus: 0.5
     command: -config.file=/etc/loki/loki-config.yml
     volumes:
       - ./loki-config.yml:/etc/loki/loki-config.yml:ro
@@ -531,8 +752,11 @@ services:
 
   # ── Promtail (log shipper: Docker → Loki) ──
   promtail:
+    <<: *hardening
     image: grafana/promtail:3.0.0
     restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.25
     volumes:
       - /var/log:/var/log:ro
       - /var/lib/docker/containers:/var/lib/docker/containers:ro
